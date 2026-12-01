@@ -128,7 +128,11 @@ class TestUpstreamLockVerification(unittest.TestCase):
         self.assertEqual(code, 0, msg=f"verify-upstream failed: {res}")
         self.assertTrue(res["ok"])
         names = {r["name"] for r in res["verified_repos"]}
-        self.assertEqual(names, {"hw-review", "pcba-design-skills", "rea"})
+        self.assertEqual(names, {"hw-review", "pcba-design-skills", "rea", "reverse-skill"}
+        )
+        upstream = REPO_ROOT / "upstream" / "reverse-skill"
+        self.assertEqual({p.name for p in upstream.iterdir()}, {".git", "LICENSE", "skills"})
+        self.assertEqual({p.name for p in (upstream / "skills").iterdir()}, {"hardware-security"})
 
     def test_verify_upstream_detects_tampering_extra_file_missing_file_and_bad_commit(self) -> None:
         fake_root = self.tmp_root / "sandbox_skill"
@@ -593,6 +597,31 @@ class TestTwoDimensionalEvidenceSubjectIsolationAndGates(unittest.TestCase):
         code, res = run_cli_inproc(["report", "--case-dir", str(self.case_dir)])
         self.assertEqual(code, 1)
         self.assertIn("continuity_only_parallel_check_unresolved", {e["code"] for e in res["integrity_errors"]})
+
+    def test_export_netlist_with_quarantine(self):
+        dossier = rea_pcb.load_dossier(self.case_dir)
+        dossier["components"] = [dict(comp_id="U1", part_number="Demo", status="verified",
+            identity_evidence_ids=["EV-001"], pin1_status="verified", pin1_evidence_ids=["EV-001"])]
+        dossier["claims"] = [dict(claim_id="C1", claim_type="pin_net", subject="target_board",
+            status="verified", component_id="U1", pin="1", net="GND", evidence_ids=["EV-001"])]
+        dossier["measurements"].append(dict(dossier["measurements"][0], meas_id="MS-002",
+            mode="resistance", value=1.0, unit="Ω", probe_b="TP1", flags=[]))
+        rea_pcb.atomic_write_json(self.case_dir, "hardware-dossier.json", dossier)
+        code, result = run_cli_inproc(["report", "--case-dir", str(self.case_dir), "--export-netlist"])
+        self.assertEqual(code, 0, result)
+        exported = json.loads((self.case_dir / "derived/reconstructed-netlist.json").read_text(encoding="utf8"))
+        self.assertEqual(exported["nets"], [["GND", "TP1", "U1.1"]])
+        self.assertEqual(exported["quarantined_continuity_pairs"],
+                         [dict(meas_id="MS-001", probe_a="U1.1", probe_b="J1.4")])
+
+    def test_power_ground_short(self):
+        dossier = rea_pcb.load_dossier(self.case_dir)
+        dossier["measurements"][0].update(mode="resistance", value=0.1, probe_a="VCC_3V3", probe_b="GND", flags=[])
+        rea_pcb.atomic_write_json(self.case_dir, "hardware-dossier.json", dossier)
+        code, result = run_cli_inproc(["report", "--case-dir", str(self.case_dir), "--export-netlist"])
+        self.assertEqual(code, 1)
+        self.assertIn("power_ground_net_short_conflict", {e["code"] for e in result["integrity_errors"]})
+        self.assertFalse((self.case_dir / "derived/reconstructed-netlist.json").exists())
 
     def test_empty_unknowns_cannot_bypass_mandatory_coverage_or_conflicts(self) -> None:
         dossier = rea_pcb.load_dossier(self.case_dir)
@@ -1150,6 +1179,7 @@ class TestRepositoryCleanlinessAndIsolation(unittest.TestCase):
             OURS_DIR / "evidence-and-gates.md",
             OURS_DIR / "measurement-csv.md",
             OURS_DIR / "re-tools.md",
+            OURS_DIR / "chip-and-port-triage.md",
             OURS_DIR / "scripts" / "rea_pcb.py",
             REPO_ROOT / "upstream" / "hw-review" / "SKILL.md",
             REPO_ROOT / "upstream" / "hw-review" / "parse_epro2.py",

@@ -57,4 +57,6 @@
 |---|---|---|
 | `dimensions` | 本板标定比例尺（`scale_mm_per_px > 0`）或卡尺实测证据 + 完整 `dimensions_mm` + 本板 `verified` 尺寸断言 | 与层数无关，只认本板标定/实测证据 |
 | `netlist`（端点连接网表） | 明确正整数 `layers` + 全部原板元件 `verified`（禁拿正向 `substitutions` 冒充）+ 本板 `verified` 网表断言 | **允许由完整端点导通实测覆盖放行**：当 `coverage.netlist.full_continuity_coverage == true` 且绑定了 `subject == "target_board"` 的实测证据（或已具备内层几何证据）时，可放行 `netlist`；否则报 `multilayer_netlist_coverage_missing` 拦截。 |
-| `layer_copper`（逐层铜皮几何） | 明确正整数 `layers` + 本板 `scale_mm_per_px > 0` 标定 + 本板 `verified` 铜层断言 | **单靠导通表测通断绝不放行 `layer_copper`**！必须同时具备 `coverage.layer_copper.inner_layer_geometry_covered == true` 且 `board_meta.inner_layer_evidence_ids` 绑定至少 1 项 `subject == "target_board"` 的内层几何图像证据（如分层打磨照 / X-Ray CT），否则报 `multilayer_inner_geometry_missing` 硬性拦截！ |
+| `layer_copper`（逐层铜皮几何） | 明确正整数 `layers` + 本板 `scale_mm_per_px > 0` 标定 + 本板 `verified` 铜层断言 | **单靠导通表测通断绝不放行 `layer_copper`**！必须同时具备 `coverage.layer_copper.inner_layer_geometry_covered == true` 且 `board_meta.inner_layer_evidence_ids` 绑定至少 1 项 `subject == "target_board"` 的内层几何图像证据，否则报 `multilayer_inner_geometry_missing` 硬性拦截！ |
+
+普通个人无法获取多层板内层。层数 ≥4 或未知时严禁臆造内层铜皮走线，默认采用 `analysis_only`，或测清关键端点后按 `functional_reproduction` 正向等价重画。

@@ -30,3 +30,9 @@
 
 - **固件与录制波形**：协同 [upstream/rea/.agents/skills/reverse-engineer-anything/SKILL.md](../upstream/rea/.agents/skills/reverse-engineer-anything/SKILL.md)（及本机 `reverse-engineer-anything` 技能）分析 `.bin/.elf` 固件分区、字符串、GPIO/DTS 线索（`source_type: "firmware"`）。
 - **双面透视描板与点位/波形**：`Sprint-Layout` 双面叠层描线时必须配合 `rea_pcb.py view --mirror-h` 核对背面水平镜像防反；`OpenBoardView`（`.brd/.fz`）与 `PulseView / Sigrok` 原始文件经 `intake` 归档，关键稳态读数经 `import` 入账。
+
+## 个人桌面辅助工具
+
+- [blueTag](https://github.com/Aodrulez/blueTag) 支持 Pico RP2040 上的 JTAG/SWD 接口识别和 UART 串口桥。确认电平域后使用；IDCODE 作为系列线索入账。
+- [CMSIS-SVD 数据库](https://github.com/cmsis-svd/cmsis-svd-data) 可按裸机固件寄存器地址核对 GPIO 配置。仓库根许可 Apache-2.0，取用器件数据前核对厂商文件许可。
+- [PCB ReTrace](https://github.com/dev-lab/pcb-retrace) 可在本地浏览器描简单双面板。默认 AGPLv3，本项目仅作外部工具使用，严禁复制代码。描线结果用 `intake` 登记，关联断言标 `candidate`。

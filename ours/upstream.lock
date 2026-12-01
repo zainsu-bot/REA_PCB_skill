@@ -33,11 +33,13 @@
       "checkout_mode": "sparse",
       "sparse_paths": [
         "/LICENSE",
-        "/.agents/skills/design-and-review-circuit"
+        "/.agents/skills/design-and-review-circuit",
+        "/.agents/skills/qualify-pcba-sourcing/LICENSE",
+        "/.agents/skills/qualify-pcba-sourcing/references/substitution-gate.md"
       ],
       "skill_entry_rel_path": ".agents/skills/design-and-review-circuit/SKILL.md",
       "commit_sha": "d41e9996f052016727403236cf0f7476f8f23a1b",
-      "file_count": 7,
+      "file_count": 9,
       "files": {
         ".agents/skills/design-and-review-circuit/agents/openai.yaml": "b9d38b286a937e88abd479ca24e8a5b7ad253764ff4a9fbeffde82c2a07a0b33",
         ".agents/skills/design-and-review-circuit/assets/circuit-review.md": "3264ea93ee180a99a0cd47c6443a0dd29cd7a569c05943811240f632a4e76734",
@@ -45,6 +47,8 @@
         ".agents/skills/design-and-review-circuit/references/circuit-audit-checklist.md": "5328d2bcf4d91abd4ed286ca27f3a6bb481c038c6bd86fc1d8acd4738251c168",
         ".agents/skills/design-and-review-circuit/references/evidence-adapters.md": "1d77b6bdc87544669da7d619549580a3cab79ee699ea08f2b4de8a90cb6d5941",
         ".agents/skills/design-and-review-circuit/SKILL.md": "5eecdf01fff35f4b5ae53ccd695f12c2032a65f24141fb5dc886d94b6d963159",
+        ".agents/skills/qualify-pcba-sourcing/LICENSE": "1a43f11958ddf1f2107ace66d918e28617535c0e6595f64552f934e774b55721",
+        ".agents/skills/qualify-pcba-sourcing/references/substitution-gate.md": "ab301974b0462178e7428176cf6ae549e571583694c56c8934be778c9fb9066a",
         "LICENSE": "1a43f11958ddf1f2107ace66d918e28617535c0e6595f64552f934e774b55721"
       }
     },
@@ -73,6 +77,26 @@
         ".agents/skills/reverse-engineer-anything/references/runtime-observation.md": "b194179c7fc8d5128b6c77046190a21dbf8c003365e11ad540224f1ddab33a94",
         ".agents/skills/reverse-engineer-anything/SKILL.md": "d1d6542ac7bdc66ebdf348e36dbd045ed4309c352a7c3b38decf16abb3767adc",
         "LICENSE": "798f9e4d18e49b30bf2f12696c8ced73dc4e1413da375a333d01281543a1ea8b"
+      }
+    },
+    {
+      "name": "reverse-skill",
+      "rel_dir": "upstream/reverse-skill",
+      "repo_url": "https://github.com/zhaoxuya520/reverse-skill.git",
+      "license": "MIT",
+      "license_rel_path": "LICENSE",
+      "checkout_mode": "sparse",
+      "sparse_paths": [
+        "/LICENSE",
+        "/skills/hardware-security"
+      ],
+      "skill_entry_rel_path": "skills/hardware-security/SKILL.md",
+      "commit_sha": "b972ad0e90f26d8f044828f004da22a4a585da12",
+      "file_count": 3,
+      "files": {
+        "LICENSE": "76c19981c8abef6fe96b021ba64bd22d68363f93f0b389a46378a0678ebcc460",
+        "skills/hardware-security/references/debug-interface-triage.md": "e74f1cb8c9ad43f4c1f82a0422a958d7c9230b285ffa02dac27554e2db95f62b",
+        "skills/hardware-security/SKILL.md": "0c983618e13278817303ab96d32ada26e5f058afc778106b45672fbb04b0ec3c"
       }
     }
   ]

@@ -7,7 +7,7 @@ description: >-
 
 # REA-PCB · 薄纪律总控路由
 
-本技能作为硬件逆向总控层：通用手册核查、电路功能与时序梳理、固件/信号分析直接路由至 `upstream/` 下锁定的 3 个只读开源技能；实物证据锁存、跨对象隔离与复现门禁由 `ours/` 补丁层确定性执行。V1 固定使用 `D:\Python\Python310\python.exe` 运行 [ours/scripts/rea_pcb.py](ours/scripts/rea_pcb.py)，不启用 MCP。
+本技能作为硬件逆向总控层：通用手册核查、电路功能与时序梳理、固件/信号分析直接路由至 `upstream/` 下锁定的 4 个只读开源技能；实物证据锁存、跨对象隔离与复现门禁由 `ours/` 补丁层确定性执行。V1.1 固定使用 `D:\Python\Python310\python.exe` 运行 [ours/scripts/rea_pcb.py](ours/scripts/rea_pcb.py)，不启用 MCP。
 
 ## 一、按材料路由上游技能与本仓补丁
 
@@ -33,7 +33,7 @@ description: >-
 
 1. **样本身份与朝向不明**：板号、修订丝印、正反面对应关系，或固件与样板对应关系不明 → 暂停跨材料拼接，先索要全景与版本特征。
 2. **丝印多候选分叉或证据冲突**：模糊丝印多候选导致引脚定义不同，或走线照片与实测冲突 → 保留 `candidates` 与 `conflicted`，暂停下游定性并给出精确网格补拍/补测点位。
-3. **多层板/遮挡区强求原板恢复**：`layers >= 4` 或 `layers == "unknown"` 缺完整端点导通覆盖时阻断 `netlist` 恢复；缺分层打磨/X-Ray CT 等内层几何证据时，即使导通测全也硬性阻断 `layer_copper` 逐层铜皮恢复，除非用户确认改走 `functional_reproduction`。
+3. **多层板/遮挡区强求原板恢复**：`layers >= 4` 或 `layers == "unknown"` 缺完整端点导通覆盖时阻断 `netlist` 恢复；缺内层几何证据时，即使导通测全也硬性阻断 `layer_copper` 逐层铜皮恢复，除非用户确认改走 `functional_reproduction`。
 4. **市电与高压储能安全红线**：涉及市电（AC 220V/110V）、一次侧高压区或大储能高压电容（`high_voltage_hazard: true`），**严禁教唆盲目上电点测**；仅采用断电安全放电后的静态测量，或接收具备隔离防护的合格人员既有记录。
 
 ## 四、案例边界、唯一 CLI 与正向交接
@@ -46,3 +46,6 @@ D:\Python\Python310\python.exe E:\REA_PCB_skill\ours\scripts\rea_pcb.py <verify-
 
 - 默认档位为 `analysis_only`；生成 `HARDWARE.md` **绝不自动触发正向建板**。
 - 仅当 `report --gate functional_reproduction` 退出码为 `0` 时，允许将已核实的外部接口、BOM 与批准的 `substitutions` 作为下游正向硬件设计的定案输入。
+
+普通个人无法获取多层板内层。层数 ≥4 或未知时严禁臆造内层铜皮走线，默认采用 `analysis_only`，或测清关键端点后按 `functional_reproduction` 正向等价重画。
+丝印或排针不明时查[桌面排查手册](ours/chip-and-port-triage.md)与[接口证据核查](upstream/reverse-skill/skills/hardware-security/SKILL.md)。替代选型按[平替门禁](upstream/pcba-design-skills/.agents/skills/qualify-pcba-sourcing/references/substitution-gate.md)记录。

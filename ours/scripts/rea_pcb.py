@@ -1198,6 +1198,45 @@ def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def reconstruct_netlist(claims, measurements):
+    parent = {}
+    quarantine = []
+
+    def root(node):
+        parent.setdefault(node, node)
+        while node != parent[node]:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def join(left, right):
+        if left and right:
+            a, b = sorted((root(left), root(right)))
+            parent[b] = a
+
+    for c in claims:
+        if (c.get("subject"), c.get("claim_type"), c.get("status")) == ("target_board", "pin_net", "verified"):
+            if c.get("component_id") and c.get("pin") is not None:
+                join(f"{c['component_id']}.{c['pin']}", c.get("net"))
+
+    for m in measurements:
+        if m.get("subject") != "target_board":
+            continue
+        a, b = m.get("probe_a"), m.get("probe_b")
+        if m.get("mode") == "continuity" and "parallel_or_low_ohm_check_required" in m.get("flags", []):
+            quarantine.append({k: m.get(k) for k in ("meas_id", "probe_a", "probe_b")})
+        value = m.get("value")
+        if (m.get("mode") == "resistance" and type(value) in (int, float)
+                and 0 <= value <= 1 and str(m.get("unit", "")).strip().lower() in ("", "ohm", "ω")):
+            join(a, b)
+
+    groups = {}
+    for node in sorted(parent):
+        groups.setdefault(root(node), []).append(node)
+    return {"nets": sorted(groups.values()), "quarantined_continuity_pairs":
+            sorted(quarantine, key=lambda pair: str(pair["meas_id"]))}
+
+
 def validate_and_evaluate(
     case_dir: Path,
     dossier: Dict[str, Any],
@@ -1864,12 +1903,21 @@ def validate_and_evaluate(
             "HIGH_VOLTAGE_HAZARD: Mains AC / high-voltage energy storage present. Do NOT perform blind live probing; restrict to discharged static measurements or qualified isolated records."
         )
 
+    netlist = reconstruct_netlist(claim_list, meas_list)
+    for nodes in netlist["nets"]:
+        labels = {node.upper() for node in nodes}
+        grounds = labels & {"GND", "AGND", "PGND", "DGND"}
+        rails = {n for n in labels if re.fullmatch(r"(?:VCC|VDD|VDDA|VIN|VBAT)(?:_[A-Z0-9.]+)?|[0-9]+(?:[.][0-9]+)?V[0-9]*", n)}
+        if len(rails) > 1 or (grounds and rails):
+            add_err("power_ground_net_short_conflict", ", ".join(sorted(rails | grounds)))
+
     gate_passed: Optional[bool] = None
     if gate is not None:
         gate_passed = (len(integrity_errors) == 0) and (len(gate_blockers) == 0)
 
     return {
         "target_tier": target_tier,
+        "netlist": netlist,
         "goal": goal,
         "gate": gate,
         "integrity_ok": len(integrity_errors) == 0,
@@ -2178,6 +2226,22 @@ def render_hardware_md(dossier: Dict[str, Any], eval_res: Dict[str, Any]) -> str
             )
         lines.append("")
 
+    lines.extend(["## 9. 正向重画交接摘要", ""])
+    for title, domain in (("供电树", "power_tree"), ("对外接口", "external_interfaces")):
+        facts = [str(c.get("statement")) for c in claim_list if c.get("subject") == "target_board"
+                 and c.get("domain") == domain and c.get("status") == "verified"]
+        lines.append(f"- {title}：{'；'.join(facts) or '待核实'}")
+    for c in comp_list:
+        lines.append(f"- 器件 {c.get('comp_id')}：{c.get('part_number')}（{c.get('status')}）")
+    for sub in sub_list:
+        if sub.get("approved_by_user") is True:
+            lines.append(f"- 已批准平替 {sub.get('target_ref')} → {sub.get('replacement_part')}")
+    for nodes in eval_res["netlist"]["nets"]:
+        lines.append("- 已归并网络：" + " ↔ ".join(nodes))
+    lines.append("- quarantined_continuity_pairs（蜂鸣待消歧）")
+    for pair in eval_res["netlist"]["quarantined_continuity_pairs"]:
+        lines.append(f"  - {pair['meas_id']}：{pair['probe_a']} / {pair['probe_b']}")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -2201,6 +2265,12 @@ def cmd_report(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     out_path = resolve_safe_write_path(case_dir, out_rel, allow_in_originals=False)
 
     eval_res = validate_and_evaluate(case_dir, dossier, goal=goal, gate=gate)
+    if args.export_netlist:
+        export = resolve_safe_write_path(case_dir, "derived/reconstructed-netlist.json", allow_in_originals=False)
+        if export == out_path:
+            raise ReaPcbError("output_collision", "Report and netlist require distinct output paths.")
+        if eval_res["integrity_ok"]:
+            atomic_write_json(case_dir, export, eval_res["netlist"])
     md_text = render_hardware_md(dossier, eval_res)
     atomic_write_bytes(case_dir, out_rel, md_text.encode("utf-8"))
 
@@ -2286,6 +2356,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--case-dir", required=True, help="Case root directory.")
     p_report.add_argument("--goal", choices=VALID_GOALS, help="Evaluation goal (default: analysis_only).")
     p_report.add_argument("--gate", choices=VALID_GOALS, help="Enforce sign-off gate (exits 1 with diagnostic report if blocked).")
+    p_report.add_argument("--export-netlist", action="store_true", help="Export grouped target-board endpoints to derived/reconstructed-netlist.json.")
     p_report.add_argument("--out", help="Output Markdown relative path inside --case-dir (default: HARDWARE.md).")
 
     return parser
