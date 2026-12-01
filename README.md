@@ -1,83 +1,78 @@
 # REA-PCB Skill (`rea-pcb`)
 
-面向实物 PCB 与电子设备的逆向证据管理、电路原理分析及复现方案推导技能包（V1：规范文档 + 轻量确定性 Python CLI，无 MCP 依赖）。
+采用 **「顶层薄纪律路由 (`SKILL.md`) + 锁定的只读 MIT 开源底座 (`upstream/`) + 最小实物补丁层 (`ours/`)」** 架构的 PCB / 电子设备逆向分析与复现推导技能包。
 
-## 运行环境要求
-
-- **Python 解释器**：`D:\Python\Python310\python.exe`（Python 3.10+ 标准库 + `Pillow >= 9.0`）
-- **物理隔离**：本仓库独立运行，不依赖其他目录的虚拟环境或脚本仓库。
-- **全局挂载路径**：仅挂载至 `C:\Users\Administrator\.agents\skills\rea-pcb`（Windows 目录联接 `mklink /J` 指向 `E:\REA_PCB_skill`）。
-
-## 仓库目录结构
+## 一、目录结构
 
 ```text
 E:\REA_PCB_skill\
-├── SKILL.md                         # 技能总控入口、四条暂停红线、高压安全规范与交接边界
-├── README.md                        # 仓库说明与快速上手指南
-├── references/
-│   ├── evidence-and-gates.md        # hardware-dossier.json 完整契约、二维证据判据与三档门禁规则
-│   ├── measurement-csv.md           # 标准测量 CSV 列定义、空值处理与蜂鸣导通防误判规范
-│   └── re-tools.md                  # 外部逆向软件、EDA 扩展插件与固件/测绘协同指南（含证据防呆边界）
-├── scripts/
-│   └── rea_pcb.py                   # 唯一确定性 CLI（intake / view / import / report）
-└── tests/
-    └── test_rea_pcb.py              # unittest 完整回归测试套件
+├── .gitignore                 # 忽略 /upstream/ 与缓存（上游由 ours/upstream.lock 按哈希锁死）
+├── SKILL.md                   # 薄纪律总控路由、上游冲突仲裁、四条红线与正向交接边界
+├── README.md                  # 架构说明、upstream 初始化/核验与补丁 CLI 指南
+├── upstream/                  # 只读检出的 3 个成熟 MIT 开源仓库（本地原样不改一行）
+│   ├── hw-review/             # ericshang98/hw-review（手册分级、逐脚验证、parse_epro2.py、DTS 对齐）
+│   ├── pcba-design-skills/    # Keitark/pcba-design-skills（仅 sparse 检出 design-and-review-circuit 子树）
+│   └── rea/                   # morluto/rea（仅 sparse 检出 reverse-engineer-anything 子树）
+└── ours/                      # 实物逆向最小补丁层
+    ├── upstream.lock          # 锁定 3 个上游仓库 URL、Commit SHA、sparse 路径及逐文件 SHA-256
+    ├── evidence-and-gates.md  # 台账契约、subject 对象隔离及 netlist/layer_copper 独立门禁
+    ├── measurement-csv.md     # 万用表标准 CSV 与 continuity 蜂鸣防误并网规范
+    ├── re-tools.md            # G2PCB / PCB转原理图 / 原理图助手 / EasyEDA AI Assistant / SchemCP 索引
+    ├── scripts/
+    │   └── rea_pcb.py         # 确定性 CLI：verify-upstream / intake / view / import / report
+    └── tests/
+        └── test_rea_pcb.py    # 完整回归与跨 upstream 联调端到端验收测试
 ```
 
-核心规范索引：
-- [总控工作流与安全红线](SKILL.md)
-- [台账 Schema、二维证据判据与三档门禁](references/evidence-and-gates.md)
-- [标准测量 CSV 格式与蜂鸣防误判规范](references/measurement-csv.md)
-- [外部逆向软件与插件武器库（5 步协同与证据边界）](references/re-tools.md)
+## 二、运行环境与挂载要求
 
-## 实物案例目录约定
+- **Python 解释器**：`D:\Python\Python310\python.exe`（标准库 + `Pillow >= 9.0`，零外部虚拟环境依赖）
+- **全局唯一挂载点**：`C:\Users\Administrator\.agents\skills\rea-pcb`（`mklink /J` 指向 `E:\REA_PCB_skill`）
+- **案例目录规范**：默认 `F:\REA_targets\<板名>\`（包含 `originals/`、`derived/`、`hardware-dossier.json`、`HARDWARE.md`）
 
-所有逆向目标板案例存放在源码仓库之外（推荐默认路径 `F:\REA_targets\<板名>\`），内部统一采用相对路径以便整目录迁移复验：
+## 三、上游底座核验与重现命令
 
-```text
-F:\REA_targets\<board_name>\
-├── originals/               # 只读锁定的原始照片、测量 CSV、固件与手册（禁止覆盖修改）
-├── derived/                 # 裁切、旋转、背面水平镜像、增强与 A1..H8 网格派生图
-├── hardware-dossier.json    # 结构化硬件逆向台账（唯一数据真源）
-└── HARDWARE.md              # 由 rea_pcb.py report 确定性渲染的分析与门禁报告
-```
-
-## 快速命令示例
+新环境拉取本仓后，可按 [ours/upstream.lock](ours/upstream.lock) 锁定的提交稀疏检出 `upstream/` 并执行逐文件哈希核验：
 
 ```powershell
-# 1. 初始化案例并登记正面原图（无比例尺标定时不传 --scale-mm-per-px，自动记为 null）
-D:\Python\Python310\python.exe E:\REA_PCB_skill\scripts\rea_pcb.py intake `
-  --case-dir F:\REA_targets\demo_ctrl `
-  --board-name DEMO-CTRL `
-  --layers 4 `
-  --revision REV-A `
-  --file D:\incoming\top.jpg `
-  --side top
+# 1. 稀疏/浅克隆检出 3 个只读 MIT 上游底座（按 ours/upstream.lock 锁定 Commit 检出）
+git clone --depth 1 https://github.com/ericshang98/hw-review.git E:\REA_PCB_skill\upstream\hw-review
+git clone --depth 1 --filter=blob:none --no-checkout --sparse https://github.com/Keitark/pcba-design-skills.git E:\REA_PCB_skill\upstream\pcba-design-skills
+git -C E:\REA_PCB_skill\upstream\pcba-design-skills sparse-checkout set --no-cone /LICENSE /.agents/skills/design-and-review-circuit
+git -C E:\REA_PCB_skill\upstream\pcba-design-skills checkout
+git clone --depth 1 --filter=blob:none --no-checkout --sparse https://github.com/morluto/rea.git E:\REA_PCB_skill\upstream\rea
+git -C E:\REA_PCB_skill\upstream\rea sparse-checkout set --no-cone /LICENSE /.agents/skills/reverse-engineer-anything
+git -C E:\REA_PCB_skill\upstream\rea checkout
 
-# 2. 生成 8x8 定位网格派生图（背面图可加 --mirror-h 与正面过孔水平对齐）
-D:\Python\Python310\python.exe E:\REA_PCB_skill\scripts\rea_pcb.py view `
-  --case-dir F:\REA_targets\demo_ctrl `
-  --evidence-id EV-001 `
-  --contrast 1.15 `
-  --grid 8x8
-
-# 3. 导入万用表静态/动态实测 CSV
-D:\Python\Python310\python.exe E:\REA_PCB_skill\scripts\rea_pcb.py import `
-  --case-dir F:\REA_targets\demo_ctrl `
-  --csv D:\incoming\measurements.csv
-
-# 4. 默认阶段分析报告（analysis_only）
-D:\Python\Python310\python.exe E:\REA_PCB_skill\scripts\rea_pcb.py report `
-  --case-dir F:\REA_targets\demo_ctrl
-
-# 5. 功能等价复现门禁签发核验（不达标返回退出码 1 并列出全部阻塞项）
-D:\Python\Python310\python.exe E:\REA_PCB_skill\scripts\rea_pcb.py report `
-  --case-dir F:\REA_targets\demo_ctrl `
-  --gate functional_reproduction
+# 2. 离线逐文件 SHA-256、Commit SHA、LICENSE 与工作区洁净度强核验
+D:\Python\Python310\python.exe E:\REA_PCB_skill\ours\scripts\rea_pcb.py verify-upstream
 ```
 
-## 自动化测试
+## 四、补丁 CLI 常用命令
 
 ```powershell
-D:\Python\Python310\python.exe -m unittest discover -s E:\REA_PCB_skill\tests -v
+# 1. 登记待测板原图（默认 subject="target_board"）与相似参考工程（显式隔离 subject）
+D:\Python\Python310\python.exe E:\REA_PCB_skill\ours\scripts\rea_pcb.py intake `
+  --case-dir F:\REA_targets\demo_ctrl --board-name DEMO-CTRL --layers 4 --file D:\in\top.png --side top
+
+D:\Python\Python310\python.exe E:\REA_PCB_skill\ours\scripts\rea_pcb.py intake `
+  --case-dir F:\REA_targets\demo_ctrl --file D:\in\ref_v1.epro2 --subject reference_project:ref_v1
+
+# 2. 生成背面水平镜像与网格定位视图
+D:\Python\Python310\python.exe E:\REA_PCB_skill\ours\scripts\rea_pcb.py view `
+  --case-dir F:\REA_targets\demo_ctrl --evidence-id EV-001 --grid 4x4 --contrast 1.15
+
+# 3. 导入万用表标准测量 CSV
+D:\Python\Python310\python.exe E:\REA_PCB_skill\ours\scripts\rea_pcb.py import `
+  --case-dir F:\REA_targets\demo_ctrl --csv D:\in\bench.csv
+
+# 4. 导出阶段分析报告或执行复现/恢复门禁核验
+D:\Python\Python310\python.exe E:\REA_PCB_skill\ours\scripts\rea_pcb.py report `
+  --case-dir F:\REA_targets\demo_ctrl --gate functional_reproduction
+```
+
+## 五、自动化回归测试
+
+```powershell
+D:\Python\Python310\python.exe -m unittest discover -s E:\REA_PCB_skill\ours\tests -v
 ```

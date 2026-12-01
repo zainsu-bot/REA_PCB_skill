@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""REA-PCB deterministic CLI: evidence intake, aligned view derivation, measurement CSV import, and gated HARDWARE.md rendering."""
+"""REA-PCB deterministic patch CLI: verify-upstream, intake, view, import, and gated HARDWARE.md report."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -20,8 +21,9 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
 SCHEMA_VERSION = "1.0"
 
-SKILL_ROOT = Path(__file__).resolve().parents[1]
-LEXICAL_SKILL_ROOT = Path(os.path.abspath(__file__)).parents[1]
+# <SKILL_ROOT>/ours/scripts/rea_pcb.py -> parents[2] is <SKILL_ROOT>
+SKILL_ROOT = Path(__file__).resolve().parents[2]
+LEXICAL_SKILL_ROOT = Path(os.path.abspath(__file__)).parents[2]
 GLOBAL_AGENTS_SKILLS = (Path.home() / ".agents" / "skills").resolve(strict=False)
 LEXICAL_GLOBAL_AGENTS_SKILLS = Path(os.path.abspath(str(Path.home() / ".agents" / "skills")))
 
@@ -38,11 +40,13 @@ VALID_MEAS_MODES = ("voltage", "resistance", "diode", "continuity")
 VALID_CLAIM_TYPES = (
     "pin_net",
     "power_rail",
+    "rail_value",
     "module_role",
     "interface_pinout",
     "clock_boot",
     "acceptance_criterion",
     "dimension_mm",
+    "board_dimension",
     "netlist",
     "layer_copper",
     "ic_pinout_def",
@@ -78,6 +82,8 @@ REQUIRED_CSV_COLUMNS = (
     "note",
 )
 
+SUBJECT_PATTERN = re.compile(r"^(target_board|[a-z][a-z0-9_]*:[^\s]+)$")
+
 CONTINUITY_POSITIVE_TOKENS = {"beep", "buzz", "short", "pass", "closed", "true", "yes", "on"}
 EMPTY_VALUE_TOKENS = {"", "unknown", "n/a", "na", "null", "none", "-"}
 OPEN_LOOP_TOKENS = {"ol", "open", "inf", "infinity", "over_range"}
@@ -112,6 +118,18 @@ class OriginalImmutabilityError(PathSecurityError):
 
 def utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def validate_subject_tag(raw_subject: Any, *, field_name: str = "subject") -> str:
+    if not isinstance(raw_subject, str) or not raw_subject.strip():
+        raise ReaPcbError("invalid_subject", f"{field_name} must be a non-empty string.")
+    cleaned = raw_subject.strip()
+    if not SUBJECT_PATTERN.match(cleaned):
+        raise ReaPcbError(
+            "invalid_subject",
+            f"{field_name} '{cleaned}' must be 'target_board' or '<namespace>:<id>' (e.g. 'reference_project:ref_v1').",
+        )
+    return cleaned
 
 
 def _norm_parts(path: Path) -> Tuple[str, ...]:
@@ -244,7 +262,6 @@ def sha256_file(path: Path) -> str:
 def atomic_write_bytes(case_dir: Path | str, rel_or_path: Path | str, data: bytes) -> Path:
     case_dir = resolve_case_dir(str(case_dir))
     dest = resolve_safe_write_path(case_dir, rel_or_path, allow_in_originals=False)
-    # Also verify parent directory does not escape case_dir
     parent = dest.parent.resolve(strict=False)
     if parent != case_dir and not _is_strict_subpath(parent, case_dir):
         raise PathSecurityError(f"Parent directory of '{rel_or_path}' escapes --case-dir.")
@@ -266,7 +283,7 @@ def atomic_write_bytes(case_dir: Path | str, rel_or_path: Path | str, data: byte
     return dest
 
 
-def atomic_write_json(case_dir: Path, rel_or_path: Path | str, payload: Dict[str, Any]) -> Path:
+def atomic_write_json(case_dir: Path | str, rel_or_path: Path | str, payload: Dict[str, Any]) -> Path:
     encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     return atomic_write_bytes(case_dir, rel_or_path, encoded)
 
@@ -325,7 +342,7 @@ def ensure_case_scaffold(case_dir: Path, board_name: Optional[str] = None) -> Tu
     return dossier_path, dossier
 
 
-def load_dossier(case_dir: Path) -> Dict[str, Any]:
+def load_dossier(case_dir: Path | str) -> Dict[str, Any]:
     dossier_path = resolve_safe_write_path(case_dir, "hardware-dossier.json", allow_in_originals=False)
     if not dossier_path.exists():
         raise ReaPcbError("missing_dossier", f"hardware-dossier.json not found in '{case_dir}'.")
@@ -458,6 +475,135 @@ def parse_recovery_scope_arg(raw_scope: str) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand 0: verify-upstream
+# ---------------------------------------------------------------------------
+
+
+def cmd_verify_upstream(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
+    repo_root = Path(args.repo_root).resolve(strict=False) if args.repo_root else SKILL_ROOT
+    lock_path = Path(args.lock_file).resolve(strict=False) if args.lock_file else (repo_root / "ours" / "upstream.lock")
+
+    if not lock_path.is_file():
+        raise ReaPcbError("missing_upstream_lock", f"Upstream lockfile not found: '{lock_path}'.")
+
+    try:
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ReaPcbError("invalid_upstream_lock", f"Invalid JSON in upstream.lock: {exc}") from exc
+
+    repos_spec = lock_data.get("repos")
+    if not isinstance(repos_spec, list) or not repos_spec:
+        raise ReaPcbError("invalid_upstream_lock", "upstream.lock must contain a non-empty 'repos' array.")
+
+    issues: List[Dict[str, str]] = []
+    verified_repos: List[Dict[str, Any]] = []
+
+    def add_issue(repo_name: str, code: str, message: str) -> None:
+        issues.append({"repo": repo_name, "code": code, "message": message})
+
+    upstream_dir = repo_root / "upstream"
+    if not upstream_dir.is_dir():
+        add_issue("upstream", "missing_upstream_dir", f"upstream/ directory missing at '{upstream_dir}'.")
+        return 1, {"ok": False, "action": "verify-upstream", "lock_file": str(lock_path), "verified_repos": [], "issues": issues}
+
+    expected_top_dirs = {Path(str(sp.get("rel_dir", ""))).name for sp in repos_spec if sp.get("rel_dir")}
+    for child in sorted(upstream_dir.iterdir(), key=lambda p: p.name):
+        if child.name not in expected_top_dirs:
+            add_issue(child.name, "unexpected_upstream_entry", f"Unexpected entry in upstream/: '{child.name}'.")
+
+    for sp in repos_spec:
+        name = str(sp.get("name", "")).strip() or "unknown"
+        rel_dir = str(sp.get("rel_dir", f"upstream/{name}"))
+        expected_sha = str(sp.get("commit_sha", "")).strip()
+        lic_rel = str(sp.get("license_rel_path", "LICENSE")).strip()
+        locked_files = sp.get("files")
+        if not isinstance(locked_files, dict) or not locked_files:
+            add_issue(name, "invalid_locked_files", f"Repo '{name}' has empty or invalid files map in upstream.lock.")
+            continue
+
+        rdir = repo_root / Path(*PurePosixPath(rel_dir).parts)
+        if not rdir.is_dir() or not (rdir / ".git").exists():
+            add_issue(name, "missing_upstream_repo", f"Locked upstream repository missing or not a git checkout: '{rdir}'.")
+            continue
+
+        # 1. Check git HEAD commit SHA
+        head_proc = subprocess.run(
+            ["git", "-C", str(rdir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        actual_head = head_proc.stdout.strip()
+        if head_proc.returncode != 0 or actual_head != expected_sha:
+            add_issue(
+                name,
+                "commit_mismatch",
+                f"Expected HEAD '{expected_sha}', got '{actual_head or head_proc.stderr.strip()}'.",
+            )
+
+        # 2. Check git worktree cleanliness
+        st_proc = subprocess.run(
+            ["git", "-C", str(rdir), "status", "--porcelain", "--untracked-files=all"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if st_proc.returncode != 0 or st_proc.stdout.strip():
+            add_issue(
+                name,
+                "dirty_worktree",
+                f"Upstream repo '{name}' has dirty git status: {st_proc.stdout.strip() or st_proc.stderr.strip()}",
+            )
+
+        # 3. Check LICENSE presence
+        lic_path = rdir / Path(*PurePosixPath(lic_rel).parts)
+        if not lic_path.is_file() or lic_path.stat().st_size == 0:
+            add_issue(name, "missing_license", f"Missing or empty LICENSE file '{lic_rel}' in '{name}'.")
+
+        # 4. Exact file-by-file SHA-256 comparison (missing, modified, and unexpected extra files)
+        disk_files: Dict[str, str] = {}
+        for p in sorted(rdir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel_parts = p.relative_to(rdir)
+            if ".git" in rel_parts.parts:
+                continue
+            disk_files[rel_parts.as_posix()] = sha256_file(p)
+
+        for rel_f, exp_fsha in sorted(locked_files.items()):
+            if rel_f not in disk_files:
+                add_issue(name, "missing_locked_file", f"Locked file missing on disk: '{rel_f}'.")
+            elif disk_files[rel_f] != exp_fsha:
+                add_issue(
+                    name,
+                    "sha256_mismatch",
+                    f"SHA-256 mismatch on '{rel_f}': expected {exp_fsha[:12]}..., got {disk_files[rel_f][:12]}...",
+                )
+
+        for rel_f in sorted(set(disk_files.keys()) - set(locked_files.keys())):
+            add_issue(name, "unexpected_extra_file", f"Unregistered extra file in upstream '{name}': '{rel_f}'.")
+
+        verified_repos.append(
+            {
+                "name": name,
+                "commit_sha": actual_head,
+                "checked_files": len(disk_files),
+            }
+        )
+
+    ok = len(issues) == 0
+    return (0 if ok else 1), {
+        "ok": ok,
+        "action": "verify-upstream",
+        "lock_file": str(lock_path),
+        "verified_repos": verified_repos,
+        "issues": issues,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Subcommand 1: intake
 # ---------------------------------------------------------------------------
 
@@ -487,6 +633,8 @@ def cmd_intake(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         if not math.isfinite(args.scale_mm_per_px) or args.scale_mm_per_px <= 0.0:
             raise ReaPcbError("invalid_scale", "--scale-mm-per-px must be a finite positive number.")
         scale_val = float(args.scale_mm_per_px)
+
+    subject_tag = validate_subject_tag(args.subject or "target_board", field_name="--subject")
 
     if not args.file:
         atomic_write_json(case_dir, "hardware-dossier.json", dossier)
@@ -538,6 +686,7 @@ def cmd_intake(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             "evidence_id": ev_id,
             "kind": kind,
             "source_type": source_type,
+            "subject": subject_tag,
             "rel_path": rel_posix,
             "sha256": file_sha,
             "size_bytes": size_bytes,
@@ -553,7 +702,7 @@ def cmd_intake(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         dossier["evidence"].append(record)
         reused_entry = False
 
-    if scale_val is not None:
+    if scale_val is not None and subject_tag == "target_board":
         cal = meta.setdefault("calibration", {"calibrated": False, "evidence_ids": [], "note": ""})
         cal["calibrated"] = True
         if ev_id not in cal.setdefault("evidence_ids", []):
@@ -567,6 +716,7 @@ def cmd_intake(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         "action": "intake",
         "case_dir": str(case_dir),
         "evidence_id": ev_id,
+        "subject": existing_entry.get("subject", subject_tag) if existing_entry else subject_tag,
         "rel_path": rel_posix,
         "sha256": file_sha,
         "size_bytes": size_bytes,
@@ -595,7 +745,7 @@ def map_view_px_to_original(
     cx, cy, cw, ch = int(crop[0]), int(crop[1]), int(crop[2]), int(crop[3])
     rot = int(coord_mapping["rotate_cw_deg"])
     mirror_h = bool(coord_mapping["mirror_h"])
-    out_w, _ = int(coord_mapping["output_size_px"][0]), int(coord_mapping["output_size_px"][1])
+    out_w = int(coord_mapping["output_size_px"][0])
 
     u2 = (out_w - 1 - vx) if mirror_h else vx
     v2 = vy
@@ -728,11 +878,11 @@ def cmd_view(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         img = img.crop((cx, cy, cx + cw, cy + ch))
 
     if args.rotate == 90:
-        img = img.transpose(Image.Transpose.ROTATE_270)  # 90 deg clockwise
+        img = img.transpose(Image.Transpose.ROTATE_270)
     elif args.rotate == 180:
         img = img.transpose(Image.Transpose.ROTATE_180)
     elif args.rotate == 270:
-        img = img.transpose(Image.Transpose.ROTATE_90)  # 270 deg clockwise
+        img = img.transpose(Image.Transpose.ROTATE_90)
 
     if args.mirror_h:
         img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
@@ -912,6 +1062,7 @@ def parse_measurement_value(raw_val: str, mode: str) -> Tuple[float | str, List[
 def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     case_dir = resolve_case_dir(args.case_dir)
     _, dossier = ensure_case_scaffold(case_dir)
+    subject_tag = validate_subject_tag(args.subject or "target_board", field_name="--subject")
 
     src_csv = Path(args.csv).resolve(strict=False)
     if not src_csv.exists() or not src_csv.is_file():
@@ -991,6 +1142,7 @@ def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             "evidence_id": ev_id,
             "kind": "measurement_csv",
             "source_type": "measurement",
+            "subject": subject_tag,
             "rel_path": rel_posix,
             "sha256": csv_sha,
             "size_bytes": size_bytes,
@@ -1006,6 +1158,7 @@ def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         dossier["evidence"].append(ev_entry)
     else:
         ev_id = ev_entry["evidence_id"]
+        subject_tag = str(ev_entry.get("subject", subject_tag))
 
     existing_keys = {(m.get("evidence_id"), m.get("row_id")) for m in dossier.get("measurements", [])}
     added_ids: List[str] = []
@@ -1020,7 +1173,7 @@ def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         if (ev_id, item["row_id"]) in existing_keys:
             continue
         meas_id = next_prefixed_id(dossier.setdefault("measurements", []), "meas_id", "MS")
-        record = {"meas_id": meas_id, "evidence_id": ev_id, **item}
+        record = {"meas_id": meas_id, "evidence_id": ev_id, "subject": subject_tag, **item}
         dossier["measurements"].append(record)
         added_ids.append(meas_id)
 
@@ -1030,6 +1183,7 @@ def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         "action": "import",
         "case_dir": str(case_dir),
         "evidence_id": ev_id,
+        "subject": subject_tag,
         "rel_path": rel_posix,
         "sha256": csv_sha,
         "rows_parsed": len(parsed_rows),
@@ -1040,7 +1194,7 @@ def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Subcommand 4: report (dossier validation, gate evaluation & HARDWARE.md render)
+# Subcommand 4: report (dossier validation, subject isolation & gate rendering)
 # ---------------------------------------------------------------------------
 
 
@@ -1104,6 +1258,11 @@ def validate_and_evaluate(
         side = ev.get("side", "unknown")
         if side not in VALID_SIDES:
             add_err("invalid_side", f"Evidence '{eid}' has invalid side '{side}'.")
+        try:
+            ev_subj = validate_subject_tag(ev.get("subject", "target_board"), field_name=f"{eid}.subject")
+            ev["subject"] = ev_subj
+        except ReaPcbError as exc:
+            add_err(exc.code, exc.message)
 
         rel_p = ev.get("rel_path")
         if rel_p is None:
@@ -1161,23 +1320,32 @@ def validate_and_evaluate(
         meid = str(ms.get("evidence_id", ""))
         if meid not in ev_by_id:
             add_err("dangling_reference", f"Measurement '{mid}' references missing evidence_id '{meid}'.")
+            default_ms_subj = "target_board"
+        else:
+            default_ms_subj = str(ev_by_id[meid].get("subject", "target_board"))
+        try:
+            ms["subject"] = validate_subject_tag(ms.get("subject", default_ms_subj), field_name=f"{mid}.subject")
+        except ReaPcbError as exc:
+            add_err(exc.code, exc.message)
         if ms.get("mode") not in VALID_MEAS_MODES:
             add_err("invalid_measurement_mode", f"Measurement '{mid}' has invalid mode '{ms.get('mode')}'.")
         ms_by_id[mid] = ms
 
-    def resolve_ref_source_type(ref_id: str, owner: str) -> Optional[str]:
+    def resolve_ref_meta(ref_id: str, owner: str) -> Optional[Tuple[str, str]]:
         if ref_id in ev_by_id:
-            return str(ev_by_id[ref_id].get("source_type"))
+            ev = ev_by_id[ref_id]
+            return str(ev.get("source_type")), str(ev.get("subject", "target_board"))
         if ref_id in ms_by_id:
-            return "measurement"
+            ms = ms_by_id[ref_id]
+            return "measurement", str(ms.get("subject", "target_board"))
         add_err("dangling_reference", f"{owner} references unknown evidence/measurement ID '{ref_id}'.")
         return None
 
-    def ref_has_calibrated_mm(ref_id: str) -> bool:
+    def ref_has_calibrated_target_mm(ref_id: str) -> bool:
         if ref_id in ms_by_id:
-            return True
+            return ms_by_id[ref_id].get("subject", "target_board") == "target_board"
         ev = ev_by_id.get(ref_id)
-        if not ev:
+        if not ev or ev.get("subject", "target_board") != "target_board":
             return False
         if ev.get("source_type") == "measurement":
             return True
@@ -1201,28 +1369,28 @@ def validate_and_evaluate(
             add_err("invalid_recovery_scope", f"Unsupported recovery_scope '{s_tok}'.")
 
     for eid in meta.get("inner_layer_evidence_ids", []):
-        resolve_ref_source_type(str(eid), "board_meta.inner_layer_evidence_ids")
+        resolve_ref_meta(str(eid), "board_meta.inner_layer_evidence_ids")
 
     cal_obj = meta.get("calibration") if isinstance(meta.get("calibration"), dict) else {}
     for eid in cal_obj.get("evidence_ids", []):
-        resolve_ref_source_type(str(eid), "board_meta.calibration.evidence_ids")
+        resolve_ref_meta(str(eid), "board_meta.calibration.evidence_ids")
 
     dim_obj = meta.get("dimensions_mm") if isinstance(meta.get("dimensions_mm"), dict) else {}
     dim_eids = [str(x) for x in dim_obj.get("evidence_ids", [])]
     for eid in dim_eids:
-        resolve_ref_source_type(eid, "board_meta.dimensions_mm.evidence_ids")
+        resolve_ref_meta(eid, "board_meta.dimensions_mm.evidence_ids")
     has_numeric_board_dim = any(
-        dim_obj.get(Field) is not None for Field in ("width_mm", "height_mm", "thickness_mm")
+        dim_obj.get(field) is not None for field in ("width_mm", "height_mm", "thickness_mm")
     )
     if has_numeric_board_dim:
-        for Field in ("width_mm", "height_mm", "thickness_mm"):
-            v = dim_obj.get(Field)
+        for field in ("width_mm", "height_mm", "thickness_mm"):
+            v = dim_obj.get(field)
             if v is not None and (not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0):
-                add_err("invalid_dimension_mm", f"board_meta.dimensions_mm.{Field} must be positive float or null.")
-        if not dim_eids or not any(ref_has_calibrated_mm(eid) for eid in dim_eids):
+                add_err("invalid_dimension_mm", f"board_meta.dimensions_mm.{field} must be positive float or null.")
+        if not dim_eids or not any(ref_has_calibrated_target_mm(eid) for eid in dim_eids):
             add_err(
                 "uncalibrated_mm_dimension",
-                "board_meta.dimensions_mm declares millimeter values without calibrated scale_mm_per_px or physical measurement evidence.",
+                "board_meta.dimensions_mm declares millimeter values without target_board calibrated scale_mm_per_px or physical measurement evidence.",
             )
 
     # 3. Substitutions
@@ -1236,7 +1404,7 @@ def validate_and_evaluate(
             add_err("duplicate_sub_id", f"Duplicate sub_id '{sid}'.")
             continue
         for eid in sub.get("evidence_ids", []):
-            resolve_ref_source_type(str(eid), f"substitution '{sid}'")
+            resolve_ref_meta(str(eid), f"substitution '{sid}'")
         if not str(sub.get("target_ref", "")).strip() or not str(sub.get("replacement_part", "")).strip():
             add_err("incomplete_substitution", f"Substitution '{sid}' requires target_ref and replacement_part.")
         if not str(sub.get("rationale", "")).strip() or not str(sub.get("verification_plan", "")).strip():
@@ -1263,9 +1431,9 @@ def validate_and_evaluate(
         id_eids = [str(x) for x in comp.get("identity_evidence_ids", [])]
         p1_eids = [str(x) for x in comp.get("pin1_evidence_ids", [])]
         for eid in id_eids:
-            resolve_ref_source_type(eid, f"component '{cid}'.identity_evidence_ids")
+            resolve_ref_meta(eid, f"component '{cid}'.identity_evidence_ids")
         for eid in p1_eids:
-            resolve_ref_source_type(eid, f"component '{cid}'.pin1_evidence_ids")
+            resolve_ref_meta(eid, f"component '{cid}'.pin1_evidence_ids")
 
         if c_status == "verified":
             pn = str(comp.get("part_number", "unknown")).strip()
@@ -1282,9 +1450,10 @@ def validate_and_evaluate(
 
         comp_by_id[cid] = comp
 
-    # 5. Claims & Two-dimensional evidence rules
+    # 5. Claims & Two-dimensional + Subject-isolation evidence rules
     claim_by_id: Dict[str, Dict[str, Any]] = {}
     resolved_claim_sources: Dict[str, List[str]] = {}
+    resolved_claim_subjects: Dict[str, List[str]] = {}
     for clm in claim_list:
         clid = str(clm.get("claim_id", "")).strip()
         if not clid:
@@ -1303,40 +1472,70 @@ def validate_and_evaluate(
         if cstatus not in VALID_STATUSES:
             add_err("invalid_status", f"Claim '{clid}' has invalid status '{cstatus}'.")
 
-        stmt_text = f"{clm.get('subject', '')} {clm.get('statement', '')}"
+        raw_csubj = clm.get("subject", "target_board")
+        try:
+            claim_subject = validate_subject_tag(raw_csubj, field_name=f"claim '{clid}'.subject")
+            clm["subject"] = claim_subject
+        except ReaPcbError as exc:
+            add_err(exc.code, exc.message)
+            claim_subject = "target_board"
+
+        stmt_text = f"{clm.get('topic', '')} {clm.get('statement', '')}"
         if "像素级 1:1" in stmt_text or "像素级1:1" in stmt_text or "pixel_1_to_1" in stmt_text.lower():
             add_err("forbidden_pseudo_concept", f"Claim '{clid}' uses forbidden '像素级 1:1' pseudo-concept.")
 
         eids = [str(x) for x in clm.get("evidence_ids", [])]
         stypes: List[str] = []
+        esubjects: List[str] = []
+        ref_pairs: List[Tuple[str, str, str]] = []
         for eid in eids:
-            st = resolve_ref_source_type(eid, f"claim '{clid}'")
-            if st and st not in stypes:
-                stypes.append(st)
+            rmeta = resolve_ref_meta(eid, f"claim '{clid}'")
+            if rmeta is not None:
+                st, rsubj = rmeta
+                ref_pairs.append((eid, st, rsubj))
+                if st not in stypes:
+                    stypes.append(st)
+                if rsubj not in esubjects:
+                    esubjects.append(rsubj)
         resolved_claim_sources[clid] = stypes
+        resolved_claim_subjects[clid] = esubjects
 
-        if ctype == "dimension_mm":
-            if not eids or not any(ref_has_calibrated_mm(eid) for eid in eids):
+        if ctype in ("dimension_mm", "board_dimension") and claim_subject == "target_board":
+            if not eids or not any(ref_has_calibrated_target_mm(eid) for eid in eids):
                 add_err(
                     "uncalibrated_mm_dimension",
-                    f"Claim '{clid}' (dimension_mm) lacks calibrated photo scale_mm_per_px or physical measurement evidence.",
+                    f"Claim '{clid}' ({ctype}) lacks target_board calibrated photo scale_mm_per_px or physical measurement evidence.",
                 )
 
         if cstatus == "verified":
             if not eids:
                 add_err("unsubstantiated_verified_claim", f"Verified claim '{clid}' has empty evidence_ids.")
-            elif set(stypes) == {"user_statement"} and ctype != "acceptance_criterion":
-                add_err(
-                    "user_statement_only_verified_claim",
-                    f"Verified board claim '{clid}' cannot rely solely on user_statement.",
-                )
-            elif stypes and set(stypes).issubset({"datasheet", "user_statement"}) and ctype != "ic_pinout_def":
-                add_err(
-                    "datasheet_only_board_claim",
-                    f"Claim '{clid}' ({ctype}) cannot be marked verified using datasheet/user_statement alone; board-level photo/measurement/firmware evidence is required.",
-                )
+            elif claim_subject == "target_board" and ctype != "ic_pinout_def":
+                if set(stypes) == {"user_statement"} and ctype != "acceptance_criterion":
+                    add_err(
+                        "user_statement_only_verified_claim",
+                        f"Verified board claim '{clid}' cannot rely solely on user_statement.",
+                    )
+                if stypes and set(stypes).issubset({"datasheet", "user_statement"}) and ctype != "acceptance_criterion":
+                    add_err(
+                        "datasheet_only_board_claim",
+                        f"Claim '{clid}' ({ctype}) cannot be marked verified using datasheet/user_statement alone.",
+                    )
 
-            if ctype == "pin_net":
+                # Hard subject-scope isolation: upgrading target_board board-level facts to 'verified'
+                # requires at least one physical photo/measurement with subject == 'target_board'.
+                target_physical_refs = [
+                    eid
+                    for (eid, st, rsubj) in ref_pairs
+                    if rsubj == "target_board" and st in {"photo", "measurement"}
+                ]
+                if not target_physical_refs:
+                    add_err(
+                        "missing_target_board_physical_evidence",
+                        f"Target-board verified claim '{clid}' ({ctype}) requires at least one subject='target_board' photo or measurement; reference_project/datasheet/external evidence alone can at most be 'candidate' or 'inferred'.",
+                    )
+
+            if ctype == "pin_net" and claim_subject == "target_board":
                 comp_ref = str(clm.get("component_id", "")).strip()
                 pin_ref = str(clm.get("pin", "")).strip()
                 net_ref = str(clm.get("net", "")).strip()
@@ -1361,14 +1560,13 @@ def validate_and_evaluate(
                         )
                     board_refs = [
                         eid
-                        for eid in eids
-                        if (eid in ms_by_id)
-                        or (eid in ev_by_id and ev_by_id[eid].get("source_type") in {"photo", "measurement"})
+                        for (eid, st, rsubj) in ref_pairs
+                        if rsubj == "target_board" and st in {"photo", "measurement"}
                     ]
                     if not board_refs:
                         add_err(
                             "unverified_pin_net_prerequisite",
-                            f"Pin-net claim '{clid}' requires photo trace or bench measurement evidence to be marked verified.",
+                            f"Pin-net claim '{clid}' requires target_board photo trace or bench measurement evidence.",
                         )
                     else:
                         non_flagged_board_refs = [
@@ -1409,7 +1607,7 @@ def validate_and_evaluate(
         if not isinstance(b_for, list) or any(g not in VALID_GOALS for g in b_for):
             add_err("invalid_blocking_for", f"Unknown '{uid}' blocking_for must be a list of valid goals.")
         for eid in unk.get("evidence_ids", []):
-            resolve_ref_source_type(str(eid), f"unknown '{uid}'")
+            resolve_ref_meta(str(eid), f"unknown '{uid}'")
         unk_by_id[uid] = unk
 
     # 7. Coverage references integrity check
@@ -1426,8 +1624,10 @@ def validate_and_evaluate(
         for sid in dom_entry.get("substitution_ids", []):
             if str(sid) not in sub_by_id:
                 add_err("dangling_reference", f"coverage.{dom_name} references unknown substitution_id '{sid}'.")
+        for ceid in dom_entry.get("continuity_evidence_ids", []):
+            resolve_ref_meta(str(ceid), f"coverage.{dom_name}.continuity_evidence_ids")
 
-    # Evaluate coverage matrix for reporting & gating
+    # Evaluate coverage matrix for target_board functional_reproduction
     functional_domain_status: Dict[str, Dict[str, Any]] = {}
     for dom_name in MANDATORY_FUNCTIONAL_DOMAINS:
         entry = coverage_map.get(dom_name)
@@ -1440,7 +1640,11 @@ def validate_and_evaluate(
             functional_domain_status[dom_name] = {"satisfied": False, "reason": "no_supporting_claims_or_substitutions"}
             continue
         bad_claims = [
-            cid for cid in c_ids if cid not in claim_by_id or claim_by_id[cid].get("status") != "verified"
+            cid
+            for cid in c_ids
+            if cid not in claim_by_id
+            or claim_by_id[cid].get("status") != "verified"
+            or claim_by_id[cid].get("subject", "target_board") != "target_board"
         ]
         bad_subs = [
             sid
@@ -1450,7 +1654,7 @@ def validate_and_evaluate(
         if bad_claims:
             functional_domain_status[dom_name] = {
                 "satisfied": False,
-                "reason": f"non_verified_claims:{','.join(bad_claims)}",
+                "reason": f"non_verified_or_non_target_claims:{','.join(bad_claims)}",
             }
         elif bad_subs:
             functional_domain_status[dom_name] = {
@@ -1463,7 +1667,7 @@ def validate_and_evaluate(
     conflicted_claims = [c["claim_id"] for c in claim_list if c.get("status") == "conflicted" and "claim_id" in c]
     conflicted_comps = [c["comp_id"] for c in comp_list if c.get("status") == "conflicted" and "comp_id" in c]
 
-    # Gate checks if --gate is requested (or compute readiness for target_tier)
+    # Gate checks
     target_tier = gate or goal
     if gate is not None:
         if gate == "analysis_only":
@@ -1519,13 +1723,18 @@ def validate_and_evaluate(
             if meta.get("orientation_verified") is not True:
                 add_blocker("unverified_orientation", "board_meta.orientation_verified must be true for board_recovery.")
 
-            sides_present = {ev.get("side") for ev in evidence_list if ev.get("kind") == "image"}
+            target_images = [
+                ev
+                for ev in evidence_list
+                if ev.get("kind") == "image" and ev.get("subject", "target_board") == "target_board"
+            ]
+            sides_present = {ev.get("side") for ev in target_images}
             if (layers == "unknown" or (isinstance(layers, int) and layers >= 2)) and not (
                 "top" in sides_present and "bottom" in sides_present
             ):
                 add_blocker(
                     "missing_top_or_bottom_photo",
-                    "Multi-sided board_recovery requires registered 'top' and 'bottom' photos.",
+                    "Multi-sided board_recovery requires registered target_board 'top' and 'bottom' photos.",
                 )
 
             valid_scopes = [s for s in rec_scope if s in VALID_RECOVERY_SCOPES]
@@ -1537,9 +1746,19 @@ def validate_and_evaluate(
 
             has_calibrated_scale = any(
                 isinstance(ev.get("scale_mm_per_px"), (int, float)) and ev.get("scale_mm_per_px") > 0
+                for ev in target_images
+            )
+            has_dim_meas = any(
+                ev.get("source_type") == "measurement" and ev.get("subject", "target_board") == "target_board"
                 for ev in evidence_list
             )
-            has_dim_meas = any(ev.get("source_type") == "measurement" for ev in evidence_list)
+            inner_geom_image_eids = [
+                str(x)
+                for x in meta.get("inner_layer_evidence_ids", [])
+                if str(x) in ev_by_id
+                and ev_by_id[str(x)].get("subject", "target_board") == "target_board"
+                and ev_by_id[str(x)].get("kind") == "image"
+            ]
 
             for sc in valid_scopes:
                 dom_entry = coverage_map.get(sc)
@@ -1548,36 +1767,64 @@ def validate_and_evaluate(
                     isinstance(dom_entry, dict)
                     and str(dom_entry.get("summary", "")).strip()
                     and dom_cids
-                    and all(cid in claim_by_id and claim_by_id[cid].get("status") == "verified" for cid in dom_cids)
+                    and all(
+                        cid in claim_by_id
+                        and claim_by_id[cid].get("status") == "verified"
+                        and claim_by_id[cid].get("subject", "target_board") == "target_board"
+                        for cid in dom_cids
+                    )
                 )
                 if not dom_verified:
                     add_blocker(
                         f"missing_recovery_coverage:{sc}",
-                        f"board_recovery scope '{sc}' lacks verified claims in coverage.{sc}.",
+                        f"board_recovery scope '{sc}' lacks verified target_board claims in coverage.{sc}.",
                     )
 
                 if sc == "dimensions":
                     if not (has_calibrated_scale or has_dim_meas):
-                        add_blocker("uncalibrated_recovery_dimensions", "Scope 'dimensions' requires scale calibration or physical measurement.")
-                    if dim_obj.get("width_mm") is None or dim_obj.get("height_mm") is None:
-                        add_blocker("incomplete_dimensions_mm", "Scope 'dimensions' requires board_meta.dimensions_mm width_mm and height_mm.")
-
-                if sc in ("netlist", "layer_copper"):
-                    if layers == "unknown":
                         add_blocker(
-                            "unknown_layer_count",
-                            f"Scope '{sc}' is blocked when board_meta.layers is 'unknown'.",
+                            "uncalibrated_recovery_dimensions",
+                            "Scope 'dimensions' requires target_board scale calibration or physical measurement.",
                         )
+                    if dim_obj.get("width_mm") is None or dim_obj.get("height_mm") is None:
+                        add_blocker(
+                            "incomplete_dimensions_mm",
+                            "Scope 'dimensions' requires board_meta.dimensions_mm width_mm and height_mm.",
+                        )
+
+                elif sc == "netlist":
+                    if layers == "unknown":
+                        add_blocker("unknown_layer_count", "Scope 'netlist' is blocked when board_meta.layers is 'unknown'.")
                     elif isinstance(layers, int) and layers >= 4:
-                        inner_eids = [str(x) for x in meta.get("inner_layer_evidence_ids", []) if str(x) in ev_by_id]
-                        inner_resolved = bool(isinstance(dom_entry, dict) and dom_entry.get("inner_layers_resolved") is True)
-                        if not inner_eids or not inner_resolved:
+                        full_cont_flag = bool(
+                            isinstance(dom_entry, dict) and dom_entry.get("full_continuity_coverage") is True
+                        )
+                        cont_refs: List[str] = []
+                        if isinstance(dom_entry, dict):
+                            cont_refs.extend(str(x) for x in dom_entry.get("continuity_evidence_ids", []))
+                            for cid in dom_cids:
+                                if cid in claim_by_id:
+                                    cont_refs.extend(str(x) for x in claim_by_id[cid].get("evidence_ids", []))
+                        has_target_meas_binding = any(
+                            (rid in ms_by_id and ms_by_id[rid].get("subject", "target_board") == "target_board")
+                            or (
+                                rid in ev_by_id
+                                and ev_by_id[rid].get("source_type") == "measurement"
+                                and ev_by_id[rid].get("subject", "target_board") == "target_board"
+                            )
+                            for rid in cont_refs
+                        )
+                        has_inner_geom = bool(
+                            inner_geom_image_eids
+                            and isinstance(dom_entry, dict)
+                            and dom_entry.get("inner_layer_geometry_covered") is True
+                        )
+                        if not ((full_cont_flag and has_target_meas_binding) or has_inner_geom):
                             add_blocker(
-                                "multilayer_inner_coverage_missing",
-                                f"{layers}-layer board lacks inner_layer_evidence_ids and inner_layers_resolved=true for scope '{sc}'.",
+                                "multilayer_netlist_coverage_missing",
+                                f"{layers}-layer netlist recovery requires full_continuity_coverage=true bound to target_board measurements (or verified inner-layer geometry).",
                             )
 
-                if sc == "netlist":
                     unverified_comps = [c.get("comp_id") for c in comp_list if c.get("status") != "verified"]
                     substituted_comps = [c.get("comp_id") for c in comp_list if c.get("substitution_id")]
                     if unverified_comps:
@@ -1591,8 +1838,26 @@ def validate_and_evaluate(
                             "Design substitutions belong to functional_reproduction and cannot sign off original board netlist recovery.",
                         )
 
-                if sc == "layer_copper" and not has_calibrated_scale:
-                    add_blocker("uncalibrated_layer_copper", "Scope 'layer_copper' requires calibrated scale_mm_per_px > 0.")
+                elif sc == "layer_copper":
+                    if not has_calibrated_scale:
+                        add_blocker(
+                            "uncalibrated_layer_copper",
+                            "Scope 'layer_copper' requires target_board calibrated scale_mm_per_px > 0.",
+                        )
+                    if layers == "unknown":
+                        add_blocker(
+                            "unknown_layer_count",
+                            "Scope 'layer_copper' is blocked when board_meta.layers is 'unknown'.",
+                        )
+                    elif isinstance(layers, int) and layers >= 4:
+                        geom_covered = bool(
+                            isinstance(dom_entry, dict) and dom_entry.get("inner_layer_geometry_covered") is True
+                        )
+                        if not (geom_covered and inner_geom_image_eids):
+                            add_blocker(
+                                "multilayer_inner_geometry_missing",
+                                f"{layers}-layer layer_copper recovery requires inner_layer_geometry_covered=true and target_board inner-layer image evidence (delayering/X-Ray CT); continuity measurements alone never unlock layer_copper.",
+                            )
 
     if meta.get("high_voltage_hazard") is True:
         warnings.append(
@@ -1614,6 +1879,7 @@ def validate_and_evaluate(
         "warnings": warnings,
         "functional_domain_status": functional_domain_status,
         "resolved_claim_sources": resolved_claim_sources,
+        "resolved_claim_subjects": resolved_claim_subjects,
     }
 
 
@@ -1641,16 +1907,16 @@ def render_hardware_md(dossier: Dict[str, Any], eval_res: Dict[str, Any]) -> str
     integrity_errors = eval_res["integrity_errors"]
     gate_blockers = eval_res["gate_blockers"]
     claim_sources = eval_res["resolved_claim_sources"]
+    claim_subjects = eval_res["resolved_claim_subjects"]
 
     lines: List[str] = []
     board_name = meta.get("board_name", "UNKNOWN-BOARD")
     lines.append(f"# HARDWARE DOSSIER REPORT · `{board_name}`")
     lines.append("")
 
-    # Gate / Stage Verdict Banner
     if not eval_res["integrity_ok"]:
         lines.append("> [!CAUTION]")
-        lines.append(f"> **台账结构或二维证据校验未通过（共 {len(integrity_errors)} 项错误）—— 严禁用于下游设计交接。**")
+        lines.append(f"> **台账结构、二维证据或 `subject` 作用域隔离校验未通过（共 {len(integrity_errors)} 项错误）—— 严禁用于下游设计交接。**")
     elif gate is not None and gate_passed is False:
         lines.append("> [!WARNING]")
         lines.append(
@@ -1714,15 +1980,15 @@ def render_hardware_md(dossier: Dict[str, Any], eval_res: Dict[str, Any]) -> str
     if not ev_list:
         lines.append("- 暂无已登记原始证据。")
     else:
-        lines.append("| ID | 来源类型 | 类别 | 面别 | 相对路径 | 像素尺寸 | 标定 (`mm/px`) | SHA-256 前缀 | 备注 |")
-        lines.append("|---|---|---|---|---|---|---|---|---|")
+        lines.append("| ID | 所属对象 (`subject`) | 来源类型 | 类别 | 面别 | 相对路径 | 像素尺寸 | 标定 (`mm/px`) | SHA-256 前缀 | 备注 |")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|")
         for ev in ev_list:
             px_str = f"{ev.get('width_px')}x{ev.get('height_px')}" if ev.get("width_px") else "-"
             sc_str = f"{ev.get('scale_mm_per_px')}" if ev.get("scale_mm_per_px") is not None else "null (未标定)"
             sha_short = str(ev.get("sha256", ""))[:12] or "-"
             lines.append(
-                f"| `{_esc_md(ev.get('evidence_id'))}` | `{_esc_md(ev.get('source_type'))}` | `{_esc_md(ev.get('kind'))}` | "
-                f"`{_esc_md(ev.get('side'))}` | `{_esc_md(ev.get('rel_path'))}` | {_esc_md(px_str)} | "
+                f"| `{_esc_md(ev.get('evidence_id'))}` | `{_esc_md(ev.get('subject', 'target_board'))}` | `{_esc_md(ev.get('source_type'))}` | "
+                f"`{_esc_md(ev.get('kind'))}` | `{_esc_md(ev.get('side'))}` | `{_esc_md(ev.get('rel_path'))}` | {_esc_md(px_str)} | "
                 f"`{_esc_md(sc_str)}` | `{sha_short}` | {_esc_md(ev.get('note'))} |"
             )
     lines.append("")
@@ -1746,13 +2012,13 @@ def render_hardware_md(dossier: Dict[str, Any], eval_res: Dict[str, Any]) -> str
     if ms_list:
         lines.append("### 2.3 结构化测量记录 (`measurements`)")
         lines.append("")
-        lines.append("| 测量 ID | 来源证据 | 行号 | 档位 | 表笔 A | 表笔 B | 读数 | 单位 | 工况条件 | 防误判标记 |")
-        lines.append("|---|---|---|---|---|---|---|---|---|---|")
+        lines.append("| 测量 ID | 所属对象 | 来源证据 | 行号 | 档位 | 表笔 A | 表笔 B | 读数 | 单位 | 工况条件 | 防误判标记 |")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
         for ms in ms_list:
             flg = ", ".join(ms.get("flags", [])) or "-"
             lines.append(
-                f"| `{_esc_md(ms.get('meas_id'))}` | `{_esc_md(ms.get('evidence_id'))}` | `{_esc_md(ms.get('row_id'))}` | "
-                f"`{_esc_md(ms.get('mode'))}` | `{_esc_md(ms.get('probe_a'))}` | `{_esc_md(ms.get('probe_b'))}` | "
+                f"| `{_esc_md(ms.get('meas_id'))}` | `{_esc_md(ms.get('subject', 'target_board'))}` | `{_esc_md(ms.get('evidence_id'))}` | "
+                f"`{_esc_md(ms.get('row_id'))}` | `{_esc_md(ms.get('mode'))}` | `{_esc_md(ms.get('probe_a'))}` | `{_esc_md(ms.get('probe_b'))}` | "
                 f"`{_esc_md(ms.get('value'))}` | {_esc_md(ms.get('unit'))} | {_esc_md(ms.get('condition'))} | `{_esc_md(flg)}` |"
             )
         lines.append("")
@@ -1779,21 +2045,23 @@ def render_hardware_md(dossier: Dict[str, Any], eval_res: Dict[str, Any]) -> str
     lines.append("")
 
     # Section 4: Claims
-    lines.append("## 4. 模块与电路连接断言表（二维证据矩阵）")
+    lines.append("## 4. 模块与电路连接断言表（二维证据 + `subject` 隔离矩阵）")
     lines.append("")
     if not claim_list:
         lines.append("- 暂无电路断言。")
     else:
-        lines.append("| 断言 ID | 类型 | 覆盖域 | 对象 (`subject`) | 结论摘录 | 状态 (`status`) | 证据来源类型 (`source_type`) | 证据引用 |")
-        lines.append("|---|---|---|---|---|---|---|---|")
+        lines.append("| 断言 ID | 断言归属 (`subject`) | 类型 | 覆盖域 | 主题 (`topic`) | 结论摘录 | 状态 | 证据来源类型 / 对象 | 证据引用 |")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
         for clm in claim_list:
             cid = str(clm.get("claim_id", ""))
             stypes = ", ".join(claim_sources.get(cid, [])) or "-"
+            esubjs = ", ".join(claim_subjects.get(cid, [])) or "-"
             eids = ", ".join(str(x) for x in clm.get("evidence_ids", [])) or "-"
+            topic_disp = clm.get("topic") or clm.get("component_id") or "-"
             lines.append(
-                f"| `{_esc_md(cid)}` | `{_esc_md(clm.get('claim_type'))}` | `{_esc_md(clm.get('domain'))}` | "
-                f"{_esc_md(clm.get('subject'))} | {_esc_md(clm.get('statement'))} | `{_esc_md(clm.get('status'))}` | "
-                f"`{_esc_md(stypes)}` | `{_esc_md(eids)}` |"
+                f"| `{_esc_md(cid)}` | `{_esc_md(clm.get('subject', 'target_board'))}` | `{_esc_md(clm.get('claim_type'))}` | "
+                f"`{_esc_md(clm.get('domain'))}` | {_esc_md(topic_disp)} | {_esc_md(clm.get('statement'))} | `{_esc_md(clm.get('status'))}` | "
+                f"`{_esc_md(stypes)}` (`{_esc_md(esubjs)}`) | `{_esc_md(eids)}` |"
             )
     lines.append("")
 
@@ -1817,7 +2085,7 @@ def render_hardware_md(dossier: Dict[str, Any], eval_res: Dict[str, Any]) -> str
     lines.append("## 6. 未知项、冲突与门禁阻断清单")
     lines.append("")
     if integrity_errors:
-        lines.append("### 6.1 台账结构与二维证据违规（必须先修复）")
+        lines.append("### 6.1 台账结构、二维证据与 `subject` 隔离违规（必须先修复）")
         lines.append("")
         for err in integrity_errors:
             lines.append(f"- ❌ **`{err['code']}`**：{_esc_md(err['message'])}")
@@ -1867,7 +2135,7 @@ def render_hardware_md(dossier: Dict[str, Any], eval_res: Dict[str, Any]) -> str
             )
     for clm in claim_list:
         if clm.get("status") == "conflicted":
-            action_steps.append(f"**[断言冲突 `{clm.get('claim_id')}`]** 复核 `{clm.get('subject')}` 的照片与实测矛盾记录。")
+            action_steps.append(f"**[断言冲突 `{clm.get('claim_id')}`]** 复核 `{clm.get('topic') or clm.get('claim_id')}` 的照片与实测矛盾记录。")
     flagged_ms = [m for m in ms_list if "parallel_or_low_ohm_check_required" in m.get("flags", [])]
     if flagged_ms:
         m_ids = ", ".join(f"`{m['meas_id']}({m['probe_a']}<->{m['probe_b']})`" for m in flagged_ms)
@@ -1899,13 +2167,14 @@ def render_hardware_md(dossier: Dict[str, Any], eval_res: Dict[str, Any]) -> str
     if meta.get("recovery_scope"):
         lines.append("### 原板恢复子范围 (`board_recovery`)")
         lines.append("")
-        lines.append("| 恢复子项 | 覆盖摘要 | 内层已解算 (`inner_layers_resolved`) | 支撑断言 ID |")
-        lines.append("|---|---|---|---|")
+        lines.append("| 恢复子项 | 覆盖摘要 | 全端点导通已测 (`full_continuity_coverage`) | 内层几何已覆 (`inner_layer_geometry_covered`) | 支撑断言 ID |")
+        lines.append("|---|---|---|---|---|")
         for sc in meta.get("recovery_scope", []):
             entry = cov_map.get(sc) if isinstance(cov_map.get(sc), dict) else {}
             refs = ", ".join(str(x) for x in entry.get("claim_ids", [])) or "-"
             lines.append(
-                f"| `{_esc_md(sc)}` | {_esc_md(entry.get('summary'))} | `{bool(entry.get('inner_layers_resolved', False))}` | `{_esc_md(refs)}` |"
+                f"| `{_esc_md(sc)}` | {_esc_md(entry.get('summary'))} | `{bool(entry.get('full_continuity_coverage', False))}` | "
+                f"`{bool(entry.get('inner_layer_geometry_covered', False))}` | `{_esc_md(refs)}` |"
             )
         lines.append("")
 
@@ -1963,9 +2232,13 @@ def cmd_report(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rea_pcb.py",
-        description="REA-PCB deterministic hardware reverse-engineering dossier & gate CLI.",
+        description="REA-PCB deterministic patch CLI: verify-upstream, intake, view, import, report.",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_ver_up = sub.add_parser("verify-upstream", help="Verify upstream/ repos against ours/upstream.lock.")
+    p_ver_up.add_argument("--repo-root", help="Optional skill repository root (default: auto-detected).")
+    p_ver_up.add_argument("--lock-file", help="Optional path to upstream.lock.")
 
     p_intake = sub.add_parser("intake", help="Initialize case directory and/or lock original artifact into originals/.")
     p_intake.add_argument("--case-dir", required=True, help="Case root directory (e.g. F:\\REA_targets\\<board_name>).")
@@ -1975,10 +2248,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_intake.add_argument("--goal", choices=VALID_GOALS, help="Default target goal (default: analysis_only).")
     p_intake.add_argument("--recovery-scope", help="Comma-separated subset of dimensions,netlist,layer_copper.")
     p_intake.add_argument("--high-voltage-hazard", action="store_true", help="Flag mains AC / high-voltage capacitor hazard.")
-    p_intake.add_argument("--file", help="Path to original photo, firmware, datasheet, or CSV to lock in originals/.")
+    p_intake.add_argument("--file", help="Path to original photo, epro2, firmware, datasheet, or CSV to lock in originals/.")
     p_intake.add_argument("--dest-name", help="Optional flat filename inside originals/.")
     p_intake.add_argument("--kind", choices=VALID_EVIDENCE_KINDS, help="Artifact kind (auto-detected if omitted).")
     p_intake.add_argument("--source-type", choices=VALID_SOURCE_TYPES, help="Evidence source_type.")
+    p_intake.add_argument(
+        "--subject",
+        default="target_board",
+        help="Entity scope tag (default: 'target_board'; or e.g. 'reference_project:ref_v1', 'datasheet_generic:STM32F103').",
+    )
     p_intake.add_argument("--side", choices=VALID_SIDES, help="Board side for photos (top|bottom|edge|oblique|n/a|unknown).")
     p_intake.add_argument("--scale-mm-per-px", type=float, help="Calibrated mm/pixel ratio; omit (null) when uncalibrated.")
     p_intake.add_argument("--calibration-note", help="Calibration reference description.")
@@ -2001,6 +2279,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--case-dir", required=True, help="Case root directory.")
     p_import.add_argument("--csv", required=True, help="Path to standard measurement CSV file.")
     p_import.add_argument("--dest-name", help="Optional flat filename inside originals/.")
+    p_import.add_argument("--subject", default="target_board", help="Entity scope tag (default: 'target_board').")
     p_import.add_argument("--note", help="Optional measurement batch note.")
 
     p_report = sub.add_parser("report", help="Validate hardware-dossier.json, evaluate gates, and deterministically render HARDWARE.md.")
@@ -2016,6 +2295,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     dispatch = {
+        "verify-upstream": cmd_verify_upstream,
         "intake": cmd_intake,
         "view": cmd_view,
         "import": cmd_import,
