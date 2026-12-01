@@ -16,12 +16,19 @@ E:\REA_PCB_skill\
 ├── README.md                        # 仓库说明与快速上手指南
 ├── references/
 │   ├── evidence-and-gates.md        # hardware-dossier.json 完整契约、二维证据判据与三档门禁规则
-│   └── measurement-csv.md           # 标准测量 CSV 列定义、空值处理与蜂鸣导通防误判规范
+│   ├── measurement-csv.md           # 标准测量 CSV 列定义、空值处理与蜂鸣导通防误判规范
+│   └── re-tools.md                  # 外部逆向软件、EDA 扩展插件与固件/测绘协同指南（含证据防呆边界）
 ├── scripts/
 │   └── rea_pcb.py                   # 唯一确定性 CLI（intake / view / import / report）
 └── tests/
     └── test_rea_pcb.py              # unittest 完整回归测试套件
 ```
+
+核心规范索引：
+- [总控工作流与安全红线](SKILL.md)
+- [台账 Schema、二维证据判据与三档门禁](references/evidence-and-gates.md)
+- [标准测量 CSV 格式与蜂鸣防误判规范](references/measurement-csv.md)
+- [外部逆向软件与插件武器库（5 步协同与证据边界）](references/re-tools.md)
 
 ## 实物案例目录约定
 

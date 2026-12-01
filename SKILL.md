@@ -27,7 +27,7 @@ description: >-
 | `functional_reproduction` | 功能等价复现 / 正向替代重制（不强求还原原板内层铜皮） | `--gate functional_reproduction` 强核 **5 个必答覆盖域**（`power_tree`、`core_ics`、`external_interfaces`、`clock_and_boot`、`acceptance_criteria`）均非空且由 `verified` 断言或经确认的 `substitutions` 支撑，且阻塞未知项与冲突均为 `0`。 |
 | `board_recovery` | 原板恢复（须显式声明 `recovery_scope` 子项） | `recovery_scope` 仅限 `dimensions`、`netlist`、`layer_copper` 组合（严禁使用“像素级 1:1”等伪概念）。无标定比例尺或实测尺寸禁报毫米值；`layers >= 4` 或 `layers == "unknown"` 缺内层证据与全网导通覆盖时，硬性阻断 `netlist` 与 `layer_copper` 签发。 |
 
-完整 Schema、二维证据判据与门禁细则见 [references/evidence-and-gates.md](references/evidence-and-gates.md)。
+完整 Schema、二维证据判据与门禁细则见 [references/evidence-and-gates.md](references/evidence-and-gates.md)；外部逆向软件、EDA 扩展插件与固件/测绘工具的 5 步协同及证据准入边界见 [references/re-tools.md](references/re-tools.md)。
 
 ## 二维证据与防抢跑规则
 

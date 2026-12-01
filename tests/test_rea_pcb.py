@@ -980,13 +980,30 @@ class TestRepositoryCleanlinessAndIsolation(unittest.TestCase):
             REPO_ROOT / "README.md",
             REPO_ROOT / "references" / "evidence-and-gates.md",
             REPO_ROOT / "references" / "measurement-csv.md",
+            REPO_ROOT / "references" / "re-tools.md",
             REPO_ROOT / "scripts" / "rea_pcb.py",
         ]
         for req in required_files:
             self.assertTrue(req.is_file(), f"Missing required repository file: {req}")
 
         skill_md = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        readme_md = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        re_tools_md = (REPO_ROOT / "references" / "re-tools.md").read_text(encoding="utf-8")
         self.assertTrue(skill_md.startswith("---\nname: rea-pcb\n"))
+        self.assertIn("references/re-tools.md", skill_md)
+        self.assertIn("references/re-tools.md", readme_md)
+
+        expected_urls = (
+            "https://ext.lceda.cn/item/pigpiggo/schematic-assistant",
+            "https://github.com/easyeda/eext-datasheet-helper",
+            "https://github.com/jifengshandian/easyeda-ai-assistant",
+            "https://ext.lceda.cn/item/darksteel/eext-gerber-import",
+            "https://ext.lceda.cn/item/darksteel/eext-pcbtosch-tool",
+            "https://github.com/easyeda/eext-generate-schematic-from-netlist",
+            "https://github.com/yuanzihao/SchemCP",
+        )
+        for url in expected_urls:
+            self.assertIn(url, re_tools_md)
 
         # Check all non-test repository files for zero dependency on external repos/venvs or private boards
         forbidden_substrings = (
