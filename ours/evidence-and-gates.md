@@ -11,8 +11,8 @@
 ### 核心字段增量契约
 
 1. **`evidence`**（原件证据）：
-   - `evidence_id`（`EV-001`）、`kind`（`image | firmware | measurement_csv | datasheet | document | statement`）
-   - `source_type`：`photo | measurement | datasheet | firmware | user_statement`
+   - `evidence_id`（`EV-001`）、`kind`（`image | firmware | measurement_csv | datasheet | schematic | document | statement`）
+   - `source_type`：`photo | measurement | datasheet | firmware | schematic | reference_project | user_statement`（`.SchDoc/.esch2/.dsn` 默认推导 `kind=schematic, source_type=schematic`，`.epro2/.PrjPcb/.PcbDoc` 默认推导 `source_type=reference_project`）
    - **`subject`（证据所属对象，必填，默认 `"target_board"`）**：
      - `"target_board"`：采自当前这块待测实物样板的照片、实测或提取固件；
      - `"reference_project:<name>"`：相似开源板/参考工程（如 `.epro2` 及 `parse_epro2.py` 解析产物）；

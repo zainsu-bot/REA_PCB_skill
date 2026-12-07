@@ -31,11 +31,19 @@ VALID_GOALS = ("analysis_only", "functional_reproduction", "board_recovery")
 VALID_RECOVERY_SCOPES = ("dimensions", "netlist", "layer_copper")
 FORBIDDEN_SCOPE_TOKENS = {"1:1", "pixel_1_to_1", "像素级1:1", "像素级 1:1", "exact_1_to_1"}
 
-VALID_SOURCE_TYPES = ("photo", "measurement", "datasheet", "firmware", "user_statement")
+VALID_SOURCE_TYPES = (
+    "photo",
+    "measurement",
+    "datasheet",
+    "firmware",
+    "schematic",
+    "reference_project",
+    "user_statement",
+)
 VALID_STATUSES = ("verified", "candidate", "inferred", "conflicted")
 VALID_PIN1_STATUSES = ("verified", "candidate", "inferred", "unknown")
 VALID_SIDES = ("top", "bottom", "edge", "oblique", "n/a", "unknown")
-VALID_EVIDENCE_KINDS = ("image", "firmware", "measurement_csv", "datasheet", "document", "statement")
+VALID_EVIDENCE_KINDS = ("image", "firmware", "measurement_csv", "datasheet", "schematic", "document", "statement")
 VALID_MEAS_MODES = ("voltage", "resistance", "diode", "continuity")
 VALID_CLAIM_TYPES = (
     "pin_net",
@@ -91,6 +99,8 @@ OPEN_LOOP_TOKENS = {"ol", "open", "inf", "infinity", "over_range"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
 FIRMWARE_EXTENSIONS = {".bin", ".hex", ".elf", ".uf2", ".rom", ".img"}
 DATASHEET_EXTENSIONS = {".pdf"}
+SCHEMATIC_EXTENSIONS = {".schdoc", ".esch2", ".esch", ".sch", ".kicad_sch", ".dsn"}
+REFERENCE_PROJECT_EXTENSIONS = {".epro2", ".eprj2", ".eprj3", ".prjpcb", ".kicad_pro", ".pcbdoc", ".epcb2", ".kicad_pcb"}
 
 
 class ReaPcbError(Exception):
@@ -378,6 +388,8 @@ def infer_kind_and_source(src_path: Path, kind_arg: Optional[str], source_arg: O
         kind = "firmware"
     elif ext in DATASHEET_EXTENSIONS:
         kind = "datasheet"
+    elif ext in SCHEMATIC_EXTENSIONS:
+        kind = "schematic"
     else:
         kind = "document"
 
@@ -389,7 +401,8 @@ def infer_kind_and_source(src_path: Path, kind_arg: Optional[str], source_arg: O
         "measurement_csv": "measurement",
         "firmware": "firmware",
         "datasheet": "datasheet",
-        "document": "user_statement",
+        "schematic": "schematic",
+        "document": "reference_project" if ext in REFERENCE_PROJECT_EXTENSIONS and not kind_arg else "user_statement",
         "statement": "user_statement",
     }
     source_type = source_arg or default_source_map[kind]

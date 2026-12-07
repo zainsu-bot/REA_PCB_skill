@@ -951,6 +951,26 @@ class TestCrossUpstreamReferenceEpro2AndRecoveryGranularity(unittest.TestCase):
         )
         self.assertEqual(c4, 0)
 
+        # Verify native schematic (.SchDoc) & reference project (.epro2) auto-inference
+        ref_sch = self.incoming / "evb_ref.SchDoc"
+        ref_sch.write_text("HEADER=Protel for Windows - Schematic Capture", encoding="utf-8")
+        c_sch, ev_sch = run_cli_subproc(
+            [
+                "intake",
+                "--case-dir",
+                str(self.case_dir),
+                "--file",
+                str(ref_sch),
+                "--subject",
+                "reference_project:ref_v1",
+            ]
+        )
+        self.assertEqual(c_sch, 0)
+        self.assertEqual(ev_sch["kind"], "schematic")
+        self.assertEqual(ev_sch["source_type"], "schematic")
+        self.assertEqual(ev_sch["subject"], "reference_project:ref_v1")
+        self.assertEqual(rea_pcb.infer_kind_and_source(Path("demo.epro2"), None, None), ("document", "reference_project"))
+
         run_cli_subproc(["view", "--case-dir", str(self.case_dir), "--evidence-id", ev_top["evidence_id"], "--grid", "4x4"])
 
         # 2. Attempt to illegally promote target_board pin_net to 'verified' using ONLY reference_project:ref_v1 + datasheet
@@ -999,7 +1019,7 @@ class TestCrossUpstreamReferenceEpro2AndRecoveryGranularity(unittest.TestCase):
                 "topic": "U2.2 -> VCC_3V3",
                 "statement": "Claimed verified on target_board solely because ref_v1.epro2 connects U2.2 to VCC_3V3.",
                 "status": "verified",
-                "evidence_ids": [ev_ref_raw["evidence_id"], ev_ref_parsed["evidence_id"], ev_ds["evidence_id"]],
+                "evidence_ids": [ev_ref_raw["evidence_id"], ev_ref_parsed["evidence_id"], ev_sch["evidence_id"], ev_ds["evidence_id"]],
             }
         ]
         rea_pcb.atomic_write_json(self.case_dir, "hardware-dossier.json", dossier)
