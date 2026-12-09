@@ -356,6 +356,7 @@ class TestViewAndMeasurements(unittest.TestCase):
     def test_crop_rotate_mirror_grid_mapping_and_mm_calibration_guard(self) -> None:
         bot_img = Image.new("RGB", (120, 80), (0, 0, 0))
         bot_img.putpixel((45, 48), (255, 0, 0))
+        bot_img.putpixel((62, 58), (0, 255, 0))
         bot_path = self.incoming / "bottom_uncal.png"
         bot_img.save(bot_path)
 
@@ -371,6 +372,31 @@ class TestViewAndMeasurements(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(bad_mm["error_code"], "uncalibrated_scale_mm")
 
+        # 1) Unannotated view: verify exact pixel transform without grid text overlap
+        code, vw_plain = run_cli_inproc(
+            [
+                "view",
+                "--case-dir",
+                str(self.case_dir),
+                "--evidence-id",
+                "EV-001",
+                "--crop",
+                "20,20,60,40",
+                "--rotate",
+                "90",
+                "--mirror-h",
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(vw_plain["output_size_px"], [40, 60])
+        dossier = rea_pcb.load_dossier(self.case_dir)
+        plain_rec = dossier["derived_views"][0]
+        with Image.open(self.case_dir / plain_rec["rel_path"]) as rendered_plain:
+            self.assertEqual(rendered_plain.getpixel((28, 25)), (255, 0, 0))
+            self.assertEqual(rendered_plain.getpixel((38, 42)), (0, 255, 0))
+            self.assertEqual(rendered_plain.getpixel((28, 24)), (0, 0, 0))
+
+        # 2) Grid-annotated view: verify coordinate mapping, grid lines, and unoccluded marker
         code, vw = run_cli_inproc(
             [
                 "view",
@@ -391,7 +417,7 @@ class TestViewAndMeasurements(unittest.TestCase):
         self.assertEqual(vw["output_size_px"], [40, 60])
 
         dossier = rea_pcb.load_dossier(self.case_dir)
-        vw_rec = dossier["derived_views"][0]
+        vw_rec = dossier["derived_views"][1]
         cmap = vw_rec["coord_mapping"]
         vx, vy = rea_pcb.map_original_px_to_view(45, 48, cmap)
         self.assertEqual((vx, vy), (28, 25))
@@ -399,7 +425,9 @@ class TestViewAndMeasurements(unittest.TestCase):
         self.assertEqual((ox, oy), (45, 48))
 
         with Image.open(self.case_dir / vw_rec["rel_path"]) as rendered:
-            self.assertEqual(rendered.getpixel((28, 25)), (255, 0, 0))
+            self.assertEqual(rendered.getpixel((20, 0)), (255, 220, 0))
+            self.assertEqual(rendered.getpixel((0, 15)), (255, 220, 0))
+            self.assertEqual(rendered.getpixel((38, 42)), (0, 255, 0))
 
         cal_path = self.incoming / "top_cal.png"
         Image.new("RGB", (200, 100), (15, 70, 35)).save(cal_path)
