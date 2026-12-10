@@ -25,7 +25,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 OURS_DIR = REPO_ROOT / "ours"
 SCRIPTS_DIR = OURS_DIR / "scripts"
 CLI_SCRIPT = SCRIPTS_DIR / "rea_pcb.py"
-UPSTREAM_PARSE_EPRO2 = REPO_ROOT / "upstream" / "hw-review" / "parse_epro2.py"
+CACHE_DIR = Path(os.environ.get("REA_PCB_UPSTREAM_DIR", REPO_ROOT.parent / ".rea-pcb-upstream"))
+UPSTREAM_PARSE_EPRO2 = CACHE_DIR / "hw-review" / "parse_epro2.py"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -127,10 +128,13 @@ class TestUpstreamLockVerification(unittest.TestCase):
         code, res = run_cli_subproc(["verify-upstream"])
         self.assertEqual(code, 0, msg=f"verify-upstream failed: {res}")
         self.assertTrue(res["ok"])
+        check = subprocess.run([sys.executable,"-B",str(SCRIPTS_DIR/"sync_upstream.py"),"--check"],
+                               capture_output=True,text=True,check=True)
+        self.assertEqual(json.loads(check.stdout), res)
         names = {r["name"] for r in res["verified_repos"]}
         self.assertEqual(names, {"hw-review", "pcba-design-skills", "rea", "reverse-skill"}
         )
-        upstream = REPO_ROOT / "upstream" / "reverse-skill"
+        upstream = CACHE_DIR / "reverse-skill"
         self.assertEqual({p.name for p in upstream.iterdir()}, {".git", "LICENSE", "skills"})
         self.assertEqual({p.name for p in (upstream / "skills").iterdir()}, {"hardware-security"})
 
@@ -139,7 +143,7 @@ class TestUpstreamLockVerification(unittest.TestCase):
         (fake_root / "upstream").mkdir(parents=True)
         (fake_root / "ours").mkdir(parents=True)
 
-        src_hw = REPO_ROOT / "upstream" / "hw-review"
+        src_hw = CACHE_DIR / "hw-review"
         dst_hw = fake_root / "upstream" / "hw-review"
         shutil.copytree(src_hw, dst_hw)
         head = subprocess.check_output(["git", "-C", str(dst_hw), "rev-parse", "HEAD"], text=True).strip()
@@ -166,14 +170,14 @@ class TestUpstreamLockVerification(unittest.TestCase):
         lock_path.write_text(json.dumps(base_lock, indent=2), encoding="utf-8")
 
         # Baseline clean sandbox passes
-        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root)])
+        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root), "--upstream-dir", str(fake_root / "upstream")])
         self.assertEqual(code, 0)
         self.assertTrue(res["ok"])
 
         # 1. Unregistered extra file
         extra_f = dst_hw / "rogue_injected.txt"
         extra_f.write_text("rogue", encoding="utf-8")
-        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root)])
+        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root), "--upstream-dir", str(fake_root / "upstream")])
         self.assertEqual(code, 1)
         issue_codes = {i["code"] for i in res["issues"]}
         self.assertIn("unexpected_extra_file", issue_codes)
@@ -184,7 +188,7 @@ class TestUpstreamLockVerification(unittest.TestCase):
         readme_f = dst_hw / "README.md"
         orig_bytes = readme_f.read_bytes()
         readme_f.write_bytes(orig_bytes + b"\n# tampered\n")
-        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root)])
+        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root), "--upstream-dir", str(fake_root / "upstream")])
         self.assertEqual(code, 1)
         issue_codes = {i["code"] for i in res["issues"]}
         self.assertIn("sha256_mismatch", issue_codes)
@@ -193,7 +197,7 @@ class TestUpstreamLockVerification(unittest.TestCase):
 
         # 3. Missing locked file
         readme_f.unlink()
-        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root)])
+        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root), "--upstream-dir", str(fake_root / "upstream")])
         self.assertEqual(code, 1)
         self.assertIn("missing_locked_file", {i["code"] for i in res["issues"]})
         readme_f.write_bytes(orig_bytes)
@@ -202,7 +206,7 @@ class TestUpstreamLockVerification(unittest.TestCase):
         bad_lock = json.loads(json.dumps(base_lock))
         bad_lock["repos"][0]["commit_sha"] = "0" * 40
         lock_path.write_text(json.dumps(bad_lock, indent=2), encoding="utf-8")
-        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root)])
+        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root), "--upstream-dir", str(fake_root / "upstream")])
         self.assertEqual(code, 1)
         self.assertIn("commit_mismatch", {i["code"] for i in res["issues"]})
 
@@ -237,7 +241,8 @@ class TestPathSecurityAndPortability(unittest.TestCase):
         for forbidden_dir in (
             REPO_ROOT,
             REPO_ROOT / "ours",
-            REPO_ROOT / "upstream" / "hw-review",
+            *(Path.home()/sub/"rogue-case" for sub in (".codex/skills",".gemini/config",".claude/skills")),
+            CACHE_DIR / "hw-review",
             Path.home() / ".agents" / "skills" / "rea-pcb",
             Path.home() / ".agents" / "skills" / "rogue-case",
         ):
@@ -531,6 +536,66 @@ class TestTwoDimensionalEvidenceSubjectIsolationAndGates(unittest.TestCase):
 
         shutil.rmtree(self.tmp_root, onerror=_clear_ro)
 
+    def test_physical_evidence_and_domain_gates(self):
+        dossier = rea_pcb.load_dossier(self.case_dir)
+        claim = dict(claim_id="C", claim_type="ic_pinout_def", domain="core_ics", subject="target_board",
+                     status="verified", topic="pinout", statement="datasheet pin", evidence_ids=["EV-002"])
+        dossier["claims"] = [claim]
+        dossier["coverage"] = {d: dict(summary=d, claim_ids=["C"]) for d in rea_pcb.MANDATORY_FUNCTIONAL_DOMAINS}
+        dossier["measurements"] = []
+        dossier["evidence"] = [ev for ev in dossier["evidence"] if ev["source_type"]=="datasheet"]
+        for gate in ("functional_reproduction","board_recovery"):
+            rea_pcb.atomic_write_json(self.case_dir, "hardware-dossier.json", dossier)
+            code, result = run_cli_inproc(["report","--case-dir",str(self.case_dir),"--gate",gate])
+            self.assertEqual(code,1)
+            self.assertFalse(result["gate_passed"])
+            self.assertFalse(result["handoff_ready_for_forward_design"])
+            self.assertIn("missing_target_board_physical_evidence",{v["code"] for v in result["gate_blockers"]})
+            if gate=="functional_reproduction":
+                for dom in rea_pcb.MANDATORY_FUNCTIONAL_DOMAINS:
+                    self.assertIn("missing_mandatory_coverage:"+dom,{v["code"] for v in result["gate_blockers"]})
+
+    def test_coverage_checks_each_claim_even_with_target_photos(self):
+        dossier = rea_pcb.load_dossier(self.case_dir)
+        dossier["claims"] = [dict(claim_id="C", claim_type="module_role", domain="core_ics",
+                                  subject="target_board", status="verified", statement="processor", evidence_ids=["EV-001"])]
+        dossier["coverage"] = {dom: dict(summary=dom, claim_ids=["C"]) for dom in rea_pcb.MANDATORY_FUNCTIONAL_DOMAINS}
+        def domains():
+            result = rea_pcb.validate_and_evaluate(self.case_dir,dossier,"functional_reproduction","functional_reproduction")
+            return {k for k,v in result["functional_domain_status"].items() if v["satisfied"]}
+        self.assertEqual(domains(), {"core_ics"})
+        dossier["claims"][0]["claim_type"] = "ic_pinout_def"
+        self.assertEqual(domains(), set())
+        dossier["claims"][0].update(claim_type="module_role", evidence_ids=["EV-002"])
+        self.assertEqual(domains(), set())
+        # Substitutions alone across all 5 domains with 0 verified physical claims must be blocked
+        dossier["substitutions"] = [dict(sub_id="S1", target_ref="U1", replacement_part="U1_ALT",
+                                         rationale="alt", verification_plan="bench", approved_by_user=True)]
+        dossier["coverage"] = {dom: dict(summary=dom, claim_ids=[], substitution_ids=["S1"])
+                               for dom in rea_pcb.MANDATORY_FUNCTIONAL_DOMAINS}
+        res_sub_only = rea_pcb.validate_and_evaluate(self.case_dir, dossier, "functional_reproduction", "functional_reproduction")
+        self.assertFalse(res_sub_only["gate_passed"])
+        self.assertIn("missing_verified_board_claims", {b["code"] for b in res_sub_only["gate_blockers"]})
+        # board_recovery scope coverage must also reject ic_pinout_def or wrong domain
+        dossier["board_meta"].update(layers=1, revision_silkscreen="V1", orientation_verified=True, recovery_scope=["netlist"])
+        dossier["claims"] = [dict(claim_id="C_PIN", claim_type="ic_pinout_def", domain="netlist",
+                                  subject="target_board", status="verified", statement="pinout", evidence_ids=["EV-001"])]
+        dossier["coverage"] = {"netlist": dict(summary="net", claim_ids=["C_PIN"], substitution_ids=[])}
+        dossier["substitutions"] = []
+        res_rec = rea_pcb.validate_and_evaluate(self.case_dir, dossier, "board_recovery", "board_recovery")
+        self.assertFalse(res_rec["gate_passed"])
+        self.assertIn("missing_recovery_coverage:netlist", {b["code"] for b in res_rec["gate_blockers"]})
+
+    def test_reference_only_verified_identity_and_pin1(self):
+        dossier = rea_pcb.load_dossier(self.case_dir)
+        dossier["evidence"][0]["subject"] = "reference_project:comparison"
+        dossier["components"] = [dict(comp_id="U1",part_number="Candidate",status="verified",pin1_status="verified",
+                                      identity_evidence_ids=["EV-001"],pin1_evidence_ids=["EV-001"])]
+        res = rea_pcb.validate_and_evaluate(self.case_dir,dossier,"board_recovery","board_recovery")
+        self.assertFalse(res["gate_passed"])
+        self.assertTrue({"missing_target_board_component_evidence","missing_target_board_pin1_evidence"}
+                        <= {v["code"] for v in res["integrity_errors"]})
+
     def test_dangling_evidence_id_and_datasheet_only_board_claim_rejected(self) -> None:
         dossier = rea_pcb.load_dossier(self.case_dir)
         dossier["claims"] = [
@@ -634,11 +699,24 @@ class TestTwoDimensionalEvidenceSubjectIsolationAndGates(unittest.TestCase):
             status="verified", component_id="U1", pin="1", net="GND", evidence_ids=["EV-001"])]
         dossier["measurements"].append(dict(dossier["measurements"][0], meas_id="MS-002",
             mode="resistance", value=1.0, unit="Ω", probe_b="TP1", flags=[]))
+        dossier["measurements"].append(dict(dossier["measurements"][-1], meas_id="MS-003",
+                                            probe_a="J2.1", probe_b="C1.1"))
         rea_pcb.atomic_write_json(self.case_dir, "hardware-dossier.json", dossier)
         code, result = run_cli_inproc(["report", "--case-dir", str(self.case_dir), "--export-netlist"])
         self.assertEqual(code, 0, result)
         exported = json.loads((self.case_dir / "derived/reconstructed-netlist.json").read_text(encoding="utf8"))
-        self.assertEqual(exported["nets"], [["GND", "TP1", "U1.1"]])
+        self.assertEqual(exported["net_groups"], [["C1.1","J2.1"], ["GND", "TP1", "U1.1"]])
+        self.assertEqual(exported["nets"], {"GND":["U1.1"], "AUTO_NET_1":["C1.1","J2.1"]})
+        import importlib.util
+        parser = Path(os.environ.get("FORWARD_NETLIST_VERIFIER",
+                      REPO_ROOT.parent/"PCB_Plus_skill"/"ours/scripts/verify_pcb_plus.py"))
+        if parser.is_file():
+            spec = importlib.util.spec_from_file_location("forward_verifier", parser)
+            forward = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(forward)
+            parts, _, owners = forward.parse_netlist_graph(exported)
+            self.assertEqual(parts["U1"]["Manufacturer Part"], "Demo")
+            self.assertEqual(owners[("U1","1")], "GND")
         self.assertEqual(exported["quarantined_continuity_pairs"],
                          [dict(meas_id="MS-001", probe_a="U1.1", probe_b="J1.4")])
 
@@ -835,7 +913,7 @@ class TestEndToEndFunctionalReproductionOnMultilayer(unittest.TestCase):
         ]
         dossier["coverage"] = {
             "power_tree": {"summary": "5V -> 3.3V LDO verified.", "claim_ids": ["CLM-001"], "substitution_ids": []},
-            "core_ics": {"summary": "U1 approved STM32F103C8T6 substitution.", "claim_ids": ["CLM-001"], "substitution_ids": ["SUB-001"]},
+            "core_ics": {"summary": "U1 approved STM32F103C8T6 substitution.", "claim_ids": [], "substitution_ids": ["SUB-001"]},
             "external_interfaces": {"summary": "J1 4-pin 5V + 3.3V UART.", "claim_ids": ["CLM-002"], "substitution_ids": []},
             "clock_and_boot": {"summary": "8MHz HSE + BOOT0 10k pulldown.", "claim_ids": ["CLM-003"], "substitution_ids": []},
             "acceptance_criteria": {"summary": "3.30V rail + 115200 UART frame.", "claim_ids": ["CLM-004"], "substitution_ids": []},
@@ -1217,9 +1295,12 @@ class TestRepositoryCleanlinessAndIsolation(unittest.TestCase):
     def test_clean_root_layout_valid_links_and_zero_external_coupling(self) -> None:
         # 1. Root directory must ONLY contain .git, .gitignore, SKILL.md, README.md, upstream, ours
         actual_root_entries = {p.name for p in REPO_ROOT.iterdir()}
-        expected_root_entries = {".git", ".gitignore", "SKILL.md", "README.md", "upstream", "ours"}
+        expected_root_entries = {".git", ".gitignore", "SKILL.md", "README.md", "ours"}
         self.assertEqual(actual_root_entries, expected_root_entries)
 
+        self.assertEqual(list(REPO_ROOT.rglob("SKILL.md")), [REPO_ROOT/"SKILL.md"])
+        for doc in ("README.md","SKILL.md"):
+            self.assertNotRegex((REPO_ROOT/doc).read_text(encoding="utf8"), r"[A-Za-z]:[\\/]")
         required_files = [
             REPO_ROOT / "SKILL.md",
             REPO_ROOT / "README.md",
@@ -1229,10 +1310,10 @@ class TestRepositoryCleanlinessAndIsolation(unittest.TestCase):
             OURS_DIR / "re-tools.md",
             OURS_DIR / "chip-and-port-triage.md",
             OURS_DIR / "scripts" / "rea_pcb.py",
-            REPO_ROOT / "upstream" / "hw-review" / "SKILL.md",
-            REPO_ROOT / "upstream" / "hw-review" / "parse_epro2.py",
-            REPO_ROOT / "upstream" / "pcba-design-skills" / ".agents" / "skills" / "design-and-review-circuit" / "SKILL.md",
-            REPO_ROOT / "upstream" / "rea" / ".agents" / "skills" / "reverse-engineer-anything" / "SKILL.md",
+            CACHE_DIR / "hw-review" / "SKILL.md",
+            CACHE_DIR / "hw-review" / "parse_epro2.py",
+            CACHE_DIR / "pcba-design-skills" / ".agents" / "skills" / "design-and-review-circuit" / "SKILL.md",
+            CACHE_DIR / "rea" / ".agents" / "skills" / "reverse-engineer-anything" / "SKILL.md",
         ]
         for req in required_files:
             self.assertTrue(req.is_file(), f"Missing required file: {req}")

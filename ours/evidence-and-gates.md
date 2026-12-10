@@ -1,6 +1,6 @@
 # 实物台账契约、`subject` 作用域隔离与三档门禁规范
 
-通用手册分级、逐脚验证、供电树/时序审查及固件分析直接遵循 `upstream/` 对应技能规范；本文档仅定义 `ours/` 补丁层新增的**实物证据台账 Schema、跨对象作用域隔离规则，以及 `functional_reproduction` / `board_recovery` 确定性门禁判据**。
+通用手册分级、逐脚验证、供电树/时序审查及固件分析直接遵循 `<UPSTREAM_DIR>` 对应技能规范；本文档仅定义 `ours/` 补丁层新增的**实物证据台账 Schema、跨对象作用域隔离规则，以及 `functional_reproduction` / `board_recovery` 确定性门禁判据**。
 
 ---
 
@@ -60,3 +60,5 @@
 | `layer_copper`（逐层铜皮几何） | 明确正整数 `layers` + 本板 `scale_mm_per_px > 0` 标定 + 本板 `verified` 铜层断言 | **单靠导通表测通断绝不放行 `layer_copper`**！必须同时具备 `coverage.layer_copper.inner_layer_geometry_covered == true` 且 `board_meta.inner_layer_evidence_ids` 绑定至少 1 项 `subject == "target_board"` 的内层几何图像证据，否则报 `multilayer_inner_geometry_missing` 硬性拦截！ |
 
 普通个人无法获取多层板内层。层数 ≥4 或未知时严禁臆造内层铜皮走线，默认采用 `analysis_only`，或测清关键端点后按 `functional_reproduction` 正向等价重画。
+
+两种复现门禁都要求本板照片或测量。每条用于功能域覆盖的断言须属于该域并关联本板实物证据，通用芯片脚位定义不能支撑功能域。器件身份与一脚方向分别核验各自引用的本板实物证据。

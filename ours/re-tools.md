@@ -22,13 +22,13 @@
 
 ## 4. 开源参考工程（`.epro2`）离线拆解（第 1–3 步）
 
-- **内置上游脚本**：[upstream/hw-review/parse_epro2.py](../upstream/hw-review/parse_epro2.py)（直接离线解压解析 `.epro2` 输出 `parsed_data.json`）
+- **内置上游脚本**：`<UPSTREAM_DIR>/hw-review/parse_epro2.py`（直接离线解压解析 `.epro2` 输出 `parsed_data.json`）
 - **外部深度拆解工具 `SchemCP`**：<https://github.com/yuanzihao/SchemCP>
 - **协同与隔离**：拆解相似开源板电源树、时钟树与 MCU 脚位时，原件与解析产物必须标为 `--subject reference_project:<name>`，严禁直接冒充 `target_board` 的 `verified` 事实。
 
 ## 5. 固件逆向与桌面测绘 / 波形采集协同（第 3–4 步）
 
-- **固件与录制波形**：协同 [upstream/rea/.agents/skills/reverse-engineer-anything/SKILL.md](../upstream/rea/.agents/skills/reverse-engineer-anything/SKILL.md)（及本机 `reverse-engineer-anything` 技能）分析 `.bin/.elf` 固件分区、字符串、GPIO/DTS 线索（`source_type: "firmware"`）。
+- **固件与录制波形**：协同 `<UPSTREAM_DIR>/rea/.agents/skills/reverse-engineer-anything/SKILL.md`（及本机 `reverse-engineer-anything` 技能）分析 `.bin/.elf` 固件分区、字符串、GPIO/DTS 线索（`source_type: "firmware"`）。
 - **双面透视描板与点位/波形**：`Sprint-Layout` 双面叠层描线时必须配合 `rea_pcb.py view --mirror-h` 核对背面水平镜像防反；`OpenBoardView`（`.brd/.fz`）与 `PulseView / Sigrok` 原始文件经 `intake` 归档，关键稳态读数经 `import` 入账。
 
 ## 个人桌面辅助工具

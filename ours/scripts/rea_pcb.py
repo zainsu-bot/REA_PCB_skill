@@ -17,15 +17,29 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont
+from contextvars import ContextVar
 
 SCHEMA_VERSION = "1.0"
 
 # <SKILL_ROOT>/ours/scripts/rea_pcb.py -> parents[2] is <SKILL_ROOT>
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 LEXICAL_SKILL_ROOT = Path(os.path.abspath(__file__)).parents[2]
-GLOBAL_AGENTS_SKILLS = (Path.home() / ".agents" / "skills").resolve(strict=False)
-LEXICAL_GLOBAL_AGENTS_SKILLS = Path(os.path.abspath(str(Path.home() / ".agents" / "skills")))
+_cache_override = ContextVar("upstream_dir", default=None)
+
+
+def cache_path(explicit=None, root=SKILL_ROOT):
+    value = explicit or _cache_override.get() or os.environ.get("REA_PCB_UPSTREAM_DIR")
+    return Path(value).expanduser().absolute() if value else root.parent / ".rea-pcb-upstream"
+
+
+def skill_paths():
+    return [LEXICAL_SKILL_ROOT, SKILL_ROOT, *(Path.home() / p for p in
+            (".agents/skills", ".codex/skills", ".gemini/config", ".claude/skills"))]
+
+
+def protected_paths():
+    return [*skill_paths(), cache_path(), SKILL_ROOT.parent / ".rea-pcb-upstream"]
+
 
 VALID_GOALS = ("analysis_only", "functional_reproduction", "board_recovery")
 VALID_RECOVERY_SCOPES = ("dimensions", "netlist", "layer_copper")
@@ -173,15 +187,9 @@ def resolve_case_dir(raw_case_dir: str) -> Path:
     if res_case.parent == res_case or lex_case.parent == lex_case:
         raise PathSecurityError(f"Refusing to use filesystem root as --case-dir: '{raw_case_dir}'.")
 
-    if _paths_overlap(res_case, SKILL_ROOT) or _paths_overlap(lex_case, LEXICAL_SKILL_ROOT):
-        raise PathSecurityError(
-            f"Refusing to use skill repository or an overlapping path as --case-dir: '{raw_case_dir}'."
-        )
-
-    if _paths_overlap(res_case, GLOBAL_AGENTS_SKILLS) or _paths_overlap(lex_case, LEXICAL_GLOBAL_AGENTS_SKILLS):
-        raise PathSecurityError(
-            f"Refusing to use global .agents/skills directory or an overlapping path as --case-dir: '{raw_case_dir}'."
-        )
+    for path in protected_paths():
+        if _paths_overlap(res_case, path.resolve()) or _paths_overlap(lex_case, path):
+            raise PathSecurityError(f"Case directory overlaps protected path '{path}'.")
 
     if res_case.exists() and not res_case.is_dir():
         raise PathSecurityError(f"--case-dir exists and is not a directory: '{raw_case_dir}'.")
@@ -211,7 +219,7 @@ def resolve_safe_write_path(
     if not _is_strict_subpath(res_target, case_dir):
         raise PathSecurityError(f"Write target '{target}' resolves outside --case-dir ('{res_target}').")
 
-    if _is_subpath_or_equal(res_target, SKILL_ROOT) or _is_subpath_or_equal(res_target, GLOBAL_AGENTS_SKILLS):
+    if any(_is_subpath_or_equal(res_target, path.resolve()) for path in protected_paths()):
         raise PathSecurityError(f"Write target '{target}' resolves into protected skill directory.")
 
     originals_dir = (case_dir / "originals").resolve(strict=False)
@@ -514,7 +522,7 @@ def cmd_verify_upstream(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     def add_issue(repo_name: str, code: str, message: str) -> None:
         issues.append({"repo": repo_name, "code": code, "message": message})
 
-    upstream_dir = repo_root / "upstream"
+    upstream_dir = cache_path(getattr(args, "upstream_dir", None), repo_root).resolve()
     if not upstream_dir.is_dir():
         add_issue("upstream", "missing_upstream_dir", f"upstream/ directory missing at '{upstream_dir}'.")
         return 1, {"ok": False, "action": "verify-upstream", "lock_file": str(lock_path), "verified_repos": [], "issues": issues}
@@ -526,7 +534,6 @@ def cmd_verify_upstream(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
 
     for sp in repos_spec:
         name = str(sp.get("name", "")).strip() or "unknown"
-        rel_dir = str(sp.get("rel_dir", f"upstream/{name}"))
         expected_sha = str(sp.get("commit_sha", "")).strip()
         lic_rel = str(sp.get("license_rel_path", "LICENSE")).strip()
         locked_files = sp.get("files")
@@ -534,7 +541,7 @@ def cmd_verify_upstream(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             add_issue(name, "invalid_locked_files", f"Repo '{name}' has empty or invalid files map in upstream.lock.")
             continue
 
-        rdir = repo_root / Path(*PurePosixPath(rel_dir).parts)
+        rdir = upstream_dir / name
         if not rdir.is_dir() or not (rdir / ".git").exists():
             add_issue(name, "missing_upstream_repo", f"Locked upstream repository missing or not a git checkout: '{rdir}'.")
             continue
@@ -557,7 +564,7 @@ def cmd_verify_upstream(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
 
         # 2. Check git worktree cleanliness
         st_proc = subprocess.run(
-            ["git", "-C", str(rdir), "status", "--porcelain", "--untracked-files=all"],
+            ["git", "--no-optional-locks", "-C", str(rdir), "status", "--porcelain", "--untracked-files=all"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -671,6 +678,7 @@ def cmd_intake(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     if kind == "image":
         if not src_path.exists() or not src_path.is_file():
             raise ReaPcbError("missing_input_file", f"Source image does not exist: '{args.file}'.")
+        from PIL import Image
         try:
             with Image.open(src_path) as img_verify:
                 img_verify.verify()
@@ -881,6 +889,7 @@ def cmd_view(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     if not math.isfinite(args.contrast) or args.contrast <= 0:
         raise ReaPcbError("invalid_contrast", "--contrast must be a finite positive number.")
 
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFont
     with Image.open(img_path) as raw_img:
         img = raw_img.convert("RGB")
         orig_w, orig_h = img.size
@@ -1211,7 +1220,7 @@ def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def reconstruct_netlist(claims, measurements):
+def reconstruct_netlist(claims, measurements, components=()):
     parent = {}
     quarantine = []
 
@@ -1227,10 +1236,16 @@ def reconstruct_netlist(claims, measurements):
             a, b = sorted((root(left), root(right)))
             parent[b] = a
 
+    named = set()
+    claim_pins = set()
     for c in claims:
         if (c.get("subject"), c.get("claim_type"), c.get("status")) == ("target_board", "pin_net", "verified"):
             if c.get("component_id") and c.get("pin") is not None:
-                join(f"{c['component_id']}.{c['pin']}", c.get("net"))
+                pin = f"{c['component_id']}.{c['pin']}"
+                if c.get("net"):
+                    named.add(c["net"])
+                    claim_pins.add(pin)
+                    join(pin, c["net"])
 
     for m in measurements:
         if m.get("subject") != "target_board":
@@ -1246,7 +1261,29 @@ def reconstruct_netlist(claims, measurements):
     groups = {}
     for node in sorted(parent):
         groups.setdefault(root(node), []).append(node)
-    return {"nets": sorted(groups.values()), "quarantined_continuity_pairs":
+    net_groups = sorted(groups.values())
+    nets = {}
+    auto_id = 1
+    reserved = set(parent)
+    for group in net_groups:
+        pins = [n for n in group if n in claim_pins or
+                (n not in named and re.fullmatch(r"[A-Za-z]+[0-9]+[A-Za-z]*\.[A-Za-z0-9_-]+", n))]
+        if not pins:
+            continue
+        labels = sorted(named.intersection(group)) or sorted(set(group) - set(pins))
+        if labels:
+            name = labels[0]
+        else:
+            while f"AUTO_NET_{auto_id}" in reserved:
+                auto_id += 1
+            name = f"AUTO_NET_{auto_id}"
+            auto_id += 1
+        nets[name] = pins
+    parts = {c["comp_id"]: {"Value": c.get("Value", c.get("value", "")),
+                            "Manufacturer Part": c.get("part_number", ""), "part_number": c.get("part_number", ""),
+                            "package": c.get("package", ""), "status": c.get("status", "")}
+             for c in components if c.get("comp_id")}
+    return {"parts": parts, "nets": nets, "net_groups": net_groups, "quarantined_continuity_pairs":
             sorted(quarantine, key=lambda pair: str(pair["meas_id"]))}
 
 
@@ -1383,6 +1420,12 @@ def validate_and_evaluate(
             add_err("invalid_measurement_mode", f"Measurement '{mid}' has invalid mode '{ms.get('mode')}'.")
         ms_by_id[mid] = ms
 
+    physical = {eid for eid, ev in ev_by_id.items() if ev.get("subject") == "target_board"
+                and (ev.get("source_type"), ev.get("kind")) in {("photo", "image"), ("measurement", "measurement_csv")}}
+    physical.update(mid for mid, ms in ms_by_id.items() if ms.get("subject") == "target_board"
+                    and ms.get("evidence_id") in physical
+                    and ev_by_id.get(ms.get("evidence_id"), {}).get("source_type") == "measurement")
+
     def resolve_ref_meta(ref_id: str, owner: str) -> Optional[Tuple[str, str]]:
         if ref_id in ev_by_id:
             ev = ev_by_id[ref_id]
@@ -1491,10 +1534,10 @@ def validate_and_evaluate(
             pn = str(comp.get("part_number", "unknown")).strip()
             if not pn or pn.lower() == "unknown":
                 add_err("unverified_component_identity", f"Component '{cid}' marked verified but part_number is unknown.")
-            if not id_eids:
-                add_err("unverified_component_identity", f"Component '{cid}' marked verified without identity_evidence_ids.")
-        if p1_status == "verified" and not p1_eids:
-            add_err("unverified_pin1_orientation", f"Component '{cid}' pin1_status is verified without pin1_evidence_ids.")
+            if physical.isdisjoint(id_eids):
+                add_err("missing_target_board_component_evidence", f"Component '{cid}' marked verified without target-board physical identity evidence.")
+        if p1_status == "verified" and physical.isdisjoint(p1_eids):
+            add_err("missing_target_board_pin1_evidence", f"Component '{cid}' lacks target-board physical pin1 evidence.")
 
         sub_ref = comp.get("substitution_id")
         if sub_ref is not None and str(sub_ref) not in sub_by_id:
@@ -1697,6 +1740,9 @@ def validate_and_evaluate(
             if cid not in claim_by_id
             or claim_by_id[cid].get("status") != "verified"
             or claim_by_id[cid].get("subject", "target_board") != "target_board"
+            or claim_by_id[cid].get("domain") != dom_name
+            or claim_by_id[cid].get("claim_type") == "ic_pinout_def"
+            or physical.isdisjoint(claim_by_id[cid].get("evidence_ids", []))
         ]
         bad_subs = [
             sid
@@ -1721,6 +1767,8 @@ def validate_and_evaluate(
 
     # Gate checks
     target_tier = gate or goal
+    if gate in ("functional_reproduction", "board_recovery") and not physical:
+        add_blocker("missing_target_board_physical_evidence", "Target-board photos or measurements required.")
     if gate is not None:
         if gate == "analysis_only":
             if len(ev_by_id) == 0:
@@ -1751,6 +1799,20 @@ def validate_and_evaluate(
                         f"missing_mandatory_coverage:{dom_name}",
                         f"Mandatory domain '{dom_name}' is not satisfied ({st_info['reason']}).",
                     )
+            has_verified_physical_claim = any(
+                cid in claim_by_id
+                and claim_by_id[cid].get("status") == "verified"
+                and claim_by_id[cid].get("subject", "target_board") == "target_board"
+                and claim_by_id[cid].get("claim_type") != "ic_pinout_def"
+                and not physical.isdisjoint(claim_by_id[cid].get("evidence_ids", []))
+                for dom_name in MANDATORY_FUNCTIONAL_DOMAINS
+                for cid in (coverage_map.get(dom_name, {}) or {}).get("claim_ids", [])
+            )
+            if not has_verified_physical_claim:
+                add_blocker(
+                    "missing_verified_board_claims",
+                    "functional_reproduction requires at least one verified target_board physical claim across mandatory domains.",
+                )
 
         elif gate == "board_recovery":
             if conflicted_comps or conflicted_claims:
@@ -1823,6 +1885,9 @@ def validate_and_evaluate(
                         cid in claim_by_id
                         and claim_by_id[cid].get("status") == "verified"
                         and claim_by_id[cid].get("subject", "target_board") == "target_board"
+                        and claim_by_id[cid].get("domain") == sc
+                        and claim_by_id[cid].get("claim_type") != "ic_pinout_def"
+                        and not physical.isdisjoint(claim_by_id[cid].get("evidence_ids", []))
                         for cid in dom_cids
                     )
                 )
@@ -1916,8 +1981,8 @@ def validate_and_evaluate(
             "HIGH_VOLTAGE_HAZARD: Mains AC / high-voltage energy storage present. Do NOT perform blind live probing; restrict to discharged static measurements or qualified isolated records."
         )
 
-    netlist = reconstruct_netlist(claim_list, meas_list)
-    for nodes in netlist["nets"]:
+    netlist = reconstruct_netlist(claim_list, meas_list, comp_list)
+    for nodes in netlist["net_groups"]:
         labels = {node.upper() for node in nodes}
         grounds = labels & {"GND", "AGND", "PGND", "DGND"}
         rails = {n for n in labels if re.fullmatch(r"(?:VCC|VDD|VDDA|VIN|VBAT)(?:_[A-Z0-9.]+)?|[0-9]+(?:[.][0-9]+)?V[0-9]*", n)}
@@ -2249,7 +2314,7 @@ def render_hardware_md(dossier: Dict[str, Any], eval_res: Dict[str, Any]) -> str
     for sub in sub_list:
         if sub.get("approved_by_user") is True:
             lines.append(f"- 已批准平替 {sub.get('target_ref')} → {sub.get('replacement_part')}")
-    for nodes in eval_res["netlist"]["nets"]:
+    for nodes in eval_res["netlist"]["net_groups"]:
         lines.append("- 已归并网络：" + " ↔ ".join(nodes))
     lines.append("- quarantined_continuity_pairs（蜂鸣待消歧）")
     for pair in eval_res["netlist"]["quarantined_continuity_pairs"]:
@@ -2283,6 +2348,8 @@ def cmd_report(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         if export == out_path:
             raise ReaPcbError("output_collision", "Report and netlist require distinct output paths.")
         if eval_res["integrity_ok"]:
+            if not eval_res["netlist"]["nets"]:
+                raise ReaPcbError("empty_netlist", "Export requires at least one connected component pin.")
             atomic_write_json(case_dir, export, eval_res["netlist"])
     md_text = render_hardware_md(dossier, eval_res)
     atomic_write_bytes(case_dir, out_rel, md_text.encode("utf-8"))
@@ -2324,7 +2391,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver_up.add_argument("--lock-file", help="Optional path to upstream.lock.")
 
     p_intake = sub.add_parser("intake", help="Initialize case directory and/or lock original artifact into originals/.")
-    p_intake.add_argument("--case-dir", required=True, help="Case root directory (e.g. F:\\REA_targets\\<board_name>).")
+    p_intake.add_argument("--case-dir", required=True, help="Case root directory outside protected paths.")
     p_intake.add_argument("--board-name", help="Board identifier stored in board_meta.board_name.")
     p_intake.add_argument("--revision", help="Revision silkscreen string (or 'unknown').")
     p_intake.add_argument("--layers", help="Positive integer copper layer count or 'unknown'.")
@@ -2372,6 +2439,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--export-netlist", action="store_true", help="Export grouped target-board endpoints to derived/reconstructed-netlist.json.")
     p_report.add_argument("--out", help="Output Markdown relative path inside --case-dir (default: HARDWARE.md).")
 
+    for command in sub.choices.values():
+        command.add_argument("--upstream-dir", help="External upstream cache directory.")
     return parser
 
 
@@ -2385,6 +2454,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "import": cmd_import,
         "report": cmd_report,
     }
+    token = _cache_override.set(args.upstream_dir)
     try:
         code, payload = dispatch[args.subcommand](args)
         print(json.dumps(payload, ensure_ascii=False))
@@ -2397,6 +2467,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }
         print(json.dumps(err_payload, ensure_ascii=False))
         return 1
+    finally:
+        _cache_override.reset(token)
 
 
 if __name__ == "__main__":
