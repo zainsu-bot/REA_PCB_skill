@@ -29,7 +29,7 @@
 
 ## 三、上游底座核验与重现命令
 
-新环境将 4 个依赖按 [ours/upstream.lock](ours/upstream.lock) 初始化到技能目录同级的 .rea-pcb-upstream。用 REA_PCB_UPSTREAM_DIR 或 --upstream-dir 指定其他外部缓存。已有仓仅核验，请先处理任何本地差异。
+新环境将 4 个依赖按 [ours/upstream.lock](ours/upstream.lock) 初始化到技能目录同级的 .rea-pcb-upstream。直接安装在宿主技能目录下时，默认缓存位于用户目录的 `.cache/.rea-pcb-upstream`。用 REA_PCB_UPSTREAM_DIR 或 --upstream-dir 指定其他外部缓存。已有仓仅核验，请先处理任何本地差异。
 
 ```sh
 python <SKILL_DIR>/ours/scripts/sync_upstream.py
@@ -67,6 +67,8 @@ python -m unittest discover -s <SKILL_DIR>/ours/tests -v
 ```
 
 普通个人无法获取多层板内层。层数 ≥4 或未知时严禁臆造内层铜皮走线，默认采用 `analysis_only`，或测清关键端点后按 `functional_reproduction` 正向等价重画。
+元件型号和一脚方向的 verified 状态需引用目标板照片，电测可作辅助证据。替代记录可填写 domain，旧记录按 core_ics 解释，覆盖域须与替代记录匹配。
+
 丝印或排针不明时查[桌面排查手册](ours/chip-and-port-triage.md)与`<UPSTREAM_DIR>/reverse-skill/skills/hardware-security/SKILL.md`。替代选型按`<UPSTREAM_DIR>/pcba-design-skills/.agents/skills/qualify-pcba-sourcing/references/substitution-gate.md`记录。
 
 联调测试直接加载正向核验器；默认从同级正向技能仓读取，也可设置 FORWARD_NETLIST_VERIFIER 指向该核验器脚本。使用 report --export-netlist 导出 parts 与 nets；原始连通分组和待复测蜂鸣对单独保留。

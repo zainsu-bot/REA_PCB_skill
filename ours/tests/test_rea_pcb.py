@@ -576,6 +576,11 @@ class TestTwoDimensionalEvidenceSubjectIsolationAndGates(unittest.TestCase):
         res_sub_only = rea_pcb.validate_and_evaluate(self.case_dir, dossier, "functional_reproduction", "functional_reproduction")
         self.assertFalse(res_sub_only["gate_passed"])
         self.assertIn("missing_verified_board_claims", {b["code"] for b in res_sub_only["gate_blockers"]})
+        dossier["substitutions"][0].update(evidence_ids=["EV-001"])
+        dossier["components"] = [dict(comp_id="U1", substitution_id="S1")]
+        self.assertEqual(domains(), {"core_ics"})
+        dossier["substitutions"][0]["domain"] = "power_tree"
+        self.assertEqual(domains(), {"power_tree"})
         # board_recovery scope coverage must also reject ic_pinout_def or wrong domain
         dossier["board_meta"].update(layers=1, revision_silkscreen="V1", orientation_verified=True, recovery_scope=["netlist"])
         dossier["claims"] = [dict(claim_id="C_PIN", claim_type="ic_pinout_def", domain="netlist",
@@ -585,6 +590,27 @@ class TestTwoDimensionalEvidenceSubjectIsolationAndGates(unittest.TestCase):
         res_rec = rea_pcb.validate_and_evaluate(self.case_dir, dossier, "board_recovery", "board_recovery")
         self.assertFalse(res_rec["gate_passed"])
         self.assertIn("missing_recovery_coverage:netlist", {b["code"] for b in res_rec["gate_blockers"]})
+
+    def test_measurement_subject_must_match_original_for_export(self):
+        dossier = rea_pcb.load_dossier(self.case_dir)
+        row = dossier["measurements"][0]
+        row.update(subject="target_board", mode="resistance", value=0.2, unit="ohm", flags=[])
+        source = next(e for e in dossier["evidence"] if e["evidence_id"] == row["evidence_id"])
+        source["subject"] = "reference_project:comparison"
+        rea_pcb.atomic_write_json(self.case_dir, "hardware-dossier.json", dossier)
+        code, result = run_cli_inproc(["report", "--case-dir", str(self.case_dir), "--export-netlist"])
+        self.assertEqual(code, 1)
+        self.assertFalse(result["integrity_ok"])
+        self.assertFalse((self.case_dir / "derived/reconstructed-netlist.json").exists())
+
+    def test_continuity_cannot_identify_part_or_orientation(self):
+        dossier = rea_pcb.load_dossier(self.case_dir)
+        dossier["components"] = [dict(comp_id="U1", part_number="Demo", status="verified",
+                                      pin1_status="verified", identity_evidence_ids=["MS-001"],
+                                      pin1_evidence_ids=["MS-001"])]
+        result = rea_pcb.validate_and_evaluate(self.case_dir, dossier, "board_recovery", "board_recovery")
+        self.assertTrue({"missing_target_board_component_evidence", "missing_target_board_pin1_evidence"}
+                        <= {e["code"] for e in result["integrity_errors"]})
 
     def test_reference_only_verified_identity_and_pin1(self):
         dossier = rea_pcb.load_dossier(self.case_dir)

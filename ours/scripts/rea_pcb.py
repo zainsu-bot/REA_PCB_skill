@@ -29,7 +29,12 @@ _cache_override = ContextVar("upstream_dir", default=None)
 
 def cache_path(explicit=None, root=SKILL_ROOT):
     value = explicit or _cache_override.get() or os.environ.get("REA_PCB_UPSTREAM_DIR")
-    return Path(value).expanduser().absolute() if value else root.parent / ".rea-pcb-upstream"
+    if value:
+        return Path(value).expanduser().absolute()
+    parent = root.parent
+    if any(parent.is_relative_to(p) for p in skill_paths()):
+        parent = Path.home() / ".cache"
+    return parent / ".rea-pcb-upstream"
 
 
 def skill_paths():
@@ -1416,12 +1421,19 @@ def validate_and_evaluate(
             ms["subject"] = validate_subject_tag(ms.get("subject", default_ms_subj), field_name=f"{mid}.subject")
         except ReaPcbError as exc:
             add_err(exc.code, exc.message)
+        if meid in ev_by_id:
+            source = ev_by_id[meid]
+            if (source.get("source_type"), source.get("kind")) != ("measurement", "measurement_csv"):
+                add_err("invalid_measurement_source", f"Measurement '{mid}' must reference an imported measurement file.")
+            if ms.get("subject") != default_ms_subj:
+                add_err("measurement_subject_mismatch", f"Measurement '{mid}' and its source identify different subjects.")
         if ms.get("mode") not in VALID_MEAS_MODES:
             add_err("invalid_measurement_mode", f"Measurement '{mid}' has invalid mode '{ms.get('mode')}'.")
         ms_by_id[mid] = ms
 
     physical = {eid for eid, ev in ev_by_id.items() if ev.get("subject") == "target_board"
                 and (ev.get("source_type"), ev.get("kind")) in {("photo", "image"), ("measurement", "measurement_csv")}}
+    identity_photos = {eid for eid in physical if ev_by_id[eid]["kind"] == "image"}
     physical.update(mid for mid, ms in ms_by_id.items() if ms.get("subject") == "target_board"
                     and ms.get("evidence_id") in physical
                     and ev_by_id.get(ms.get("evidence_id"), {}).get("source_type") == "measurement")
@@ -1534,9 +1546,9 @@ def validate_and_evaluate(
             pn = str(comp.get("part_number", "unknown")).strip()
             if not pn or pn.lower() == "unknown":
                 add_err("unverified_component_identity", f"Component '{cid}' marked verified but part_number is unknown.")
-            if physical.isdisjoint(id_eids):
+            if identity_photos.isdisjoint(id_eids):
                 add_err("missing_target_board_component_evidence", f"Component '{cid}' marked verified without target-board physical identity evidence.")
-        if p1_status == "verified" and physical.isdisjoint(p1_eids):
+        if p1_status == "verified" and identity_photos.isdisjoint(p1_eids):
             add_err("missing_target_board_pin1_evidence", f"Component '{cid}' lacks target-board physical pin1 evidence.")
 
         sub_ref = comp.get("substitution_id")
@@ -1748,6 +1760,9 @@ def validate_and_evaluate(
             sid
             for sid in s_ids
             if sid not in sub_by_id or sub_by_id[sid].get("approved_by_user") is not True
+            or sub_by_id[sid].get("domain", "core_ics") != dom_name
+            or sub_by_id[sid].get("target_ref") not in comp_by_id
+            or physical.isdisjoint(sub_by_id[sid].get("evidence_ids", []))
         ]
         if bad_claims:
             functional_domain_status[dom_name] = {
@@ -1757,7 +1772,7 @@ def validate_and_evaluate(
         elif bad_subs:
             functional_domain_status[dom_name] = {
                 "satisfied": False,
-                "reason": f"unapproved_substitutions:{','.join(bad_subs)}",
+                "reason": f"unsupported_substitutions:{','.join(bad_subs)}",
             }
         else:
             functional_domain_status[dom_name] = {"satisfied": True, "reason": "ok"}
