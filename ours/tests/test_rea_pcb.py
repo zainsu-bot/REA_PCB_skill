@@ -717,6 +717,12 @@ class TestTwoDimensionalEvidenceSubjectIsolationAndGates(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("continuity_only_parallel_check_unresolved", {e["code"] for e in res["integrity_errors"]})
 
+        dossier["claims"][0]["evidence_ids"] = ["EV-002", dossier["measurements"][0]["evidence_id"]]
+        rea_pcb.atomic_write_json(self.case_dir, "hardware-dossier.json", dossier)
+        code, res = run_cli_inproc(["report", "--case-dir", str(self.case_dir), "--export-netlist"])
+        self.assertEqual(code, 1)
+        self.assertFalse((self.case_dir / "derived/reconstructed-netlist.json").exists())
+
     def test_export_netlist_with_quarantine(self):
         dossier = rea_pcb.load_dossier(self.case_dir)
         dossier["components"] = [dict(comp_id="U1", part_number="Demo", status="verified",

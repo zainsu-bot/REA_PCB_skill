@@ -38,7 +38,7 @@ def cache_path(explicit=None, root=SKILL_ROOT):
 
 
 def skill_paths():
-    return [LEXICAL_SKILL_ROOT, SKILL_ROOT, *(Path.home() / p for p in
+    return [LEXICAL_SKILL_ROOT, SKILL_ROOT, Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve() / "skills", *(Path.home() / p for p in
             (".agents/skills", ".codex/skills", ".gemini/config", ".claude/skills"))]
 
 
@@ -1679,10 +1679,9 @@ def validate_and_evaluate(
                         non_flagged_board_refs = [
                             eid
                             for eid in board_refs
-                            if not (
-                                eid in ms_by_id
-                                and "parallel_or_low_ohm_check_required" in ms_by_id[eid].get("flags", [])
-                            )
+                            if (eid in identity_photos or
+                                (eid in ms_by_id and ms_by_id[eid].get("mode") != "continuity"
+                                 and "parallel_or_low_ohm_check_required" not in ms_by_id[eid].get("flags", [])))
                         ]
                         if not non_flagged_board_refs:
                             add_err(
