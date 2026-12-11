@@ -1086,15 +1086,23 @@ def parse_measurement_value(raw_val: str, mode: str) -> Tuple[float | str, List[
     return numeric, flags
 
 
-def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
-    case_dir = resolve_case_dir(args.case_dir)
-    _, dossier = ensure_case_scaffold(case_dir)
-    subject_tag = validate_subject_tag(args.subject or "target_board", field_name="--subject")
+def low_resistance(row: Dict[str, Any]) -> bool:
+    value = row.get("value")
+    if row.get("mode") != "resistance" or type(value) not in (int, float):
+        return False
+    unit = str(row.get("unit", "")).strip()
+    if unit.startswith("m") and unit[1:].casefold() in {"ω", "ohm", "ohms"}:
+        value /= 1000
+    elif unit.casefold() not in {"ω", "ohm", "ohms"}:
+        return False
+    return 0 <= value <= 1
 
-    src_csv = Path(args.csv).resolve(strict=False)
-    if not src_csv.exists() or not src_csv.is_file():
-        raise ReaPcbError("missing_input_file", f"Measurement CSV does not exist: '{args.csv}'.")
 
+def bare_board_link(row: Dict[str, Any]) -> bool:
+    return str(row.get("condition", "")).strip().lower() == "bare_board" and low_resistance(row)
+
+
+def read_measurement_rows(src_csv: Path) -> List[Dict[str, Any]]:
     csv_text = src_csv.read_text(encoding="utf-8-sig")
     reader = csv.DictReader(csv_text.splitlines())
     if reader.fieldnames is None:
@@ -1146,12 +1154,22 @@ def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
                 "condition": row.get("condition", ""),
                 "note": row.get("note", ""),
                 "flags": flags,
-                "net_merge_allowed_alone": "parallel_or_low_ohm_check_required" not in flags,
             }
         )
 
     if not parsed_rows:
         raise ReaPcbError("empty_csv", "Measurement CSV contains zero measurement rows.")
+    return parsed_rows
+
+
+def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
+    case_dir = resolve_case_dir(args.case_dir)
+    _, dossier = ensure_case_scaffold(case_dir)
+    subject_tag = validate_subject_tag(args.subject or "target_board", field_name="--subject")
+    src_csv = Path(args.csv).resolve(strict=False)
+    if not src_csv.is_file():
+        raise ReaPcbError("missing_input_file", f"Measurement CSV does not exist: '{args.csv}'.")
+    parsed_rows = read_measurement_rows(src_csv)
 
     rel_posix, csv_sha, size_bytes, _ = lock_file_into_originals(
         case_dir, dossier, args.csv, dest_name=args.dest_name
@@ -1201,6 +1219,7 @@ def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             continue
         meas_id = next_prefixed_id(dossier.setdefault("measurements", []), "meas_id", "MS")
         record = {"meas_id": meas_id, "evidence_id": ev_id, "subject": subject_tag, **item}
+        record["net_merge_allowed_alone"] = bare_board_link(item)
         dossier["measurements"].append(record)
         added_ids.append(meas_id)
 
@@ -1228,6 +1247,7 @@ def cmd_import(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
 def reconstruct_netlist(claims, measurements, components=()):
     parent = {}
     quarantine = []
+    pending_resistance = []
 
     def root(node):
         parent.setdefault(node, node)
@@ -1258,10 +1278,10 @@ def reconstruct_netlist(claims, measurements, components=()):
         a, b = m.get("probe_a"), m.get("probe_b")
         if m.get("mode") == "continuity" and "parallel_or_low_ohm_check_required" in m.get("flags", []):
             quarantine.append({k: m.get(k) for k in ("meas_id", "probe_a", "probe_b")})
-        value = m.get("value")
-        if (m.get("mode") == "resistance" and type(value) in (int, float)
-                and 0 <= value <= 1 and str(m.get("unit", "")).strip().lower() in ("", "ohm", "ω")):
+        if bare_board_link(m):
             join(a, b)
+        elif low_resistance(m):
+            pending_resistance.append({k: m.get(k) for k in ("meas_id", "probe_a", "probe_b", "value", "unit")})
 
     groups = {}
     for node in sorted(parent):
@@ -1288,8 +1308,9 @@ def reconstruct_netlist(claims, measurements, components=()):
                             "Manufacturer Part": c.get("part_number", ""), "part_number": c.get("part_number", ""),
                             "package": c.get("package", ""), "status": c.get("status", "")}
              for c in components if c.get("comp_id")}
-    return {"parts": parts, "nets": nets, "net_groups": net_groups, "quarantined_continuity_pairs":
-            sorted(quarantine, key=lambda pair: str(pair["meas_id"]))}
+    return {"parts": parts, "nets": nets, "net_groups": net_groups,
+            "quarantined_continuity_pairs": sorted(quarantine, key=lambda pair: str(pair["meas_id"])),
+            "unconfirmed_resistance_pairs": pending_resistance}
 
 
 def validate_and_evaluate(
@@ -1335,6 +1356,7 @@ def validate_and_evaluate(
 
     # 1. Index evidence, derived_views, measurements
     ev_by_id: Dict[str, Dict[str, Any]] = {}
+    measurement_files = {}
     for ev in evidence_list:
         eid = str(ev.get("evidence_id", "")).strip()
         if not eid:
@@ -1371,6 +1393,8 @@ def validate_and_evaluate(
                     add_err("missing_original_file", f"Evidence '{eid}' file not found: '{rel_p}'.")
                 elif sha256_file(disk_p) != ev.get("sha256"):
                     add_err("tampered_original", f"Evidence '{eid}' SHA-256 mismatch on '{rel_p}'.")
+                elif (stype, kind) == ("measurement", "measurement_csv"):
+                    measurement_files[eid] = disk_p
             except ReaPcbError as exc:
                 add_err(exc.code, exc.message)
 
@@ -1403,6 +1427,7 @@ def validate_and_evaluate(
         vw_by_id[vid] = vw
 
     ms_by_id: Dict[str, Dict[str, Any]] = {}
+    original_rows = {}
     for ms in meas_list:
         mid = str(ms.get("meas_id", "")).strip()
         if not mid:
@@ -1427,6 +1452,17 @@ def validate_and_evaluate(
                 add_err("invalid_measurement_source", f"Measurement '{mid}' must reference an imported measurement file.")
             if ms.get("subject") != default_ms_subj:
                 add_err("measurement_subject_mismatch", f"Measurement '{mid}' and its source identify different subjects.")
+            if meid in measurement_files:
+                if meid not in original_rows:
+                    try:
+                        original_rows[meid] = {r["row_id"]: r for r in read_measurement_rows(measurement_files[meid])}
+                    except (ReaPcbError, UnicodeError, csv.Error) as exc:
+                        original_rows[meid] = {}
+                        add_err("invalid_measurement_source", f"Cannot read registered measurement CSV '{meid}': {exc}")
+                original = original_rows[meid].get(str(ms.get("row_id", "")))
+                fields = ("mode", "probe_a", "probe_b", "value", "unit", "condition")
+                if original is None or any(ms.get(k) != original[k] for k in fields):
+                    add_err("measurement_row_mismatch", f"Measurement '{mid}' does not match its locked CSV row.")
         if ms.get("mode") not in VALID_MEAS_MODES:
             add_err("invalid_measurement_mode", f"Measurement '{mid}' has invalid mode '{ms.get('mode')}'.")
         ms_by_id[mid] = ms
@@ -1676,17 +1712,17 @@ def validate_and_evaluate(
                             f"Pin-net claim '{clid}' requires target_board photo trace or bench measurement evidence.",
                         )
                     else:
-                        non_flagged_board_refs = [
-                            eid
-                            for eid in board_refs
-                            if (eid in identity_photos or
-                                (eid in ms_by_id and ms_by_id[eid].get("mode") != "continuity"
-                                 and "parallel_or_low_ohm_check_required" not in ms_by_id[eid].get("flags", [])))
-                        ]
-                        if not non_flagged_board_refs:
+                        endpoints = {f"{comp_ref}.{pin_ref}", net_ref}
+                        rows = [ms_by_id[eid] for eid in board_refs if eid in ms_by_id]
+                        matched = [row for row in rows if {row.get("probe_a"), row.get("probe_b")} == endpoints]
+                        if any(row.get("mode") == "resistance" and row.get("value") == "OL" for row in matched):
+                            add_err("pin_net_open_circuit", f"Claim '{clid}' cites an open circuit across its endpoints.")
+                        elif identity_photos.isdisjoint(board_refs) and not any(bare_board_link(row) for row in matched):
+                            code = ("continuity_only_parallel_check_unresolved" if not rows or
+                                    all(row.get("mode") == "continuity" for row in rows) else "unsupported_pin_net_measurement")
                             add_err(
-                                "continuity_only_parallel_check_unresolved",
-                                f"Pin-net claim '{clid}' relies solely on buzzer continuity with parallel_or_low_ohm_check_required; disambiguate with photo trace or precision resistance/voltage check.",
+                                code, f"Claim '{clid}' requires a target-board trace photo or a bare-board low-resistance "
+                                f"reading between {comp_ref}.{pin_ref} and {net_ref}.",
                             )
 
         elif ctype == "pin_net" and clm.get("component_id"):
@@ -1996,7 +2032,10 @@ def validate_and_evaluate(
         )
 
     netlist = reconstruct_netlist(claim_list, meas_list, comp_list)
-    for nodes in netlist["net_groups"]:
+    inspected_groups = [*netlist["net_groups"]]
+    for pair in netlist["unconfirmed_resistance_pairs"]:
+        inspected_groups.append([pair["probe_a"], pair["probe_b"]])
+    for nodes in inspected_groups:
         labels = {node.upper() for node in nodes}
         grounds = labels & {"GND", "AGND", "PGND", "DGND"}
         rails = {n for n in labels if re.fullmatch(r"(?:VCC|VDD|VDDA|VIN|VBAT)(?:_[A-Z0-9.]+)?|[0-9]+(?:[.][0-9]+)?V[0-9]*", n)}
@@ -2333,6 +2372,8 @@ def render_hardware_md(dossier: Dict[str, Any], eval_res: Dict[str, Any]) -> str
     lines.append("- quarantined_continuity_pairs（蜂鸣待消歧）")
     for pair in eval_res["netlist"]["quarantined_continuity_pairs"]:
         lines.append(f"  - {pair['meas_id']}：{pair['probe_a']} / {pair['probe_b']}")
+    for pair in eval_res["netlist"]["unconfirmed_resistance_pairs"]:
+        lines.append(f"- 待核实的低阻路径 {pair['meas_id']}：{pair['probe_a']} / {pair['probe_b']}，{pair['value']} {pair['unit']}")
 
     return "\n".join(lines).rstrip() + "\n"
 

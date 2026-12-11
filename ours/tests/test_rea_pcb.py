@@ -723,39 +723,65 @@ class TestTwoDimensionalEvidenceSubjectIsolationAndGates(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse((self.case_dir / "derived/reconstructed-netlist.json").exists())
 
-    def test_export_netlist_with_quarantine(self):
+    def import_rows(self, records):
+        csv_file = self.incoming / "extra.csv"
+        csv_file.write_text("row_id,mode,probe_a,probe_b,value,unit,condition,note\n" + records, encoding="utf8")
+        code, result = run_cli_inproc(["import", "--case-dir", str(self.case_dir), "--csv", str(csv_file)])
+        self.assertEqual(code, 0, result)
+
+    def export_fixture(self):
+        self.import_rows("R1,resistance,U1.1,GND,200,mohm,bare_board,trace\n"
+                         "R2,resistance,J1.1,GND,0.4,ohm,bare_board,trace\n"
+                         "R3,resistance,R1.1,R1.2,0.22,ohm,power_off,populated board\n")
         dossier = rea_pcb.load_dossier(self.case_dir)
         dossier["components"] = [dict(comp_id="U1", part_number="Demo", status="verified",
             identity_evidence_ids=["EV-001"], pin1_status="verified", pin1_evidence_ids=["EV-001"])]
         dossier["claims"] = [dict(claim_id="C1", claim_type="pin_net", subject="target_board",
-            status="verified", component_id="U1", pin="1", net="GND", evidence_ids=["EV-001"])]
-        dossier["measurements"].append(dict(dossier["measurements"][0], meas_id="MS-002",
-            mode="resistance", value=1.0, unit="Ω", probe_b="TP1", flags=[]))
-        dossier["measurements"].append(dict(dossier["measurements"][-1], meas_id="MS-003",
-                                            probe_a="J2.1", probe_b="C1.1"))
+            status="verified", component_id="U1", pin="1", net="GND", evidence_ids=["MS-002"])]
         rea_pcb.atomic_write_json(self.case_dir, "hardware-dossier.json", dossier)
         code, result = run_cli_inproc(["report", "--case-dir", str(self.case_dir), "--export-netlist"])
         self.assertEqual(code, 0, result)
-        exported = json.loads((self.case_dir / "derived/reconstructed-netlist.json").read_text(encoding="utf8"))
-        self.assertEqual(exported["net_groups"], [["C1.1","J2.1"], ["GND", "TP1", "U1.1"]])
-        self.assertEqual(exported["nets"], {"GND":["U1.1"], "AUTO_NET_1":["C1.1","J2.1"]})
-        import importlib.util
-        parser = Path(os.environ.get("FORWARD_NETLIST_VERIFIER",
-                      REPO_ROOT.parent/"PCB_Plus_skill"/"ours/scripts/verify_pcb_plus.py"))
-        if parser.is_file():
-            spec = importlib.util.spec_from_file_location("forward_verifier", parser)
-            forward = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(forward)
-            parts, _, owners = forward.parse_netlist_graph(exported)
-            self.assertEqual(parts["U1"]["Manufacturer Part"], "Demo")
-            self.assertEqual(owners[("U1","1")], "GND")
+        return self.case_dir / "derived/reconstructed-netlist.json"
+
+    def test_export_netlist_with_quarantine(self):
+        exported = json.loads(self.export_fixture().read_bytes())
+        self.assertEqual(exported["nets"], {"GND":["J1.1","U1.1"]})
+        self.assertEqual(exported["parts"]["U1"]["Manufacturer Part"], "Demo")
+        self.assertEqual([r["meas_id"] for r in exported["unconfirmed_resistance_pairs"]], ["MS-004"])
         self.assertEqual(exported["quarantined_continuity_pairs"],
                          [dict(meas_id="MS-001", probe_a="U1.1", probe_b="J1.4")])
 
-    def test_power_ground_short(self):
+    def test_forward_netlist_cli_handoff(self):
+        script = Path(os.environ.get("FORWARD_NETLIST_VERIFIER",
+                      REPO_ROOT.parent/"PCB_Plus_skill"/"ours/scripts/verify_pcb_plus.py"))
+        if not script.is_file():
+            if "FORWARD_NETLIST_VERIFIER" in os.environ:
+                self.fail(f"Configured verifier missing: {script}")
+            self.skipTest("Install the forward verifier or set FORWARD_NETLIST_VERIFIER")
+        run = subprocess.run([sys.executable, "-B", str(script), "check-netlist", "--netlist",
+                              str(self.export_fixture())], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertTrue(json.loads(run.stdout)["ok"])
+
+    def test_verified_pin_requires_matching_electrical_proof(self):
+        self.import_rows("R1,resistance,J2.2,J2.3,OL,ohm,bare_board,unrelated\n"
+                         "R2,resistance,GND,U1.1,OL,ohm,bare_board,open\n"
+                         "R3,resistance,U1.1,GND,0.22,ohm,power_off,loaded\n")
         dossier = rea_pcb.load_dossier(self.case_dir)
-        dossier["measurements"][0].update(mode="resistance", value=0.1, probe_a="VCC_3V3", probe_b="GND", flags=[])
-        rea_pcb.atomic_write_json(self.case_dir, "hardware-dossier.json", dossier)
+        dossier["components"] = [dict(comp_id="U1", part_number="Demo", status="verified",
+            identity_evidence_ids=["EV-001"], pin1_status="verified", pin1_evidence_ids=["EV-001"])]
+        for eid, issue in (("MS-002","unsupported_pin_net_measurement"), ("MS-003","pin_net_open_circuit"),
+                           ("MS-004","unsupported_pin_net_measurement")):
+            dossier["claims"] = [dict(claim_id="C1", claim_type="pin_net", subject="target_board",
+                status="verified", component_id="U1", pin="1", net="GND", evidence_ids=[eid])]
+            rea_pcb.atomic_write_json(self.case_dir, "hardware-dossier.json", dossier)
+            code, result = run_cli_inproc(["report", "--case-dir", str(self.case_dir), "--export-netlist"])
+            self.assertEqual(code, 1)
+            self.assertIn(issue,{e["code"] for e in result["integrity_errors"]})
+            self.assertFalse((self.case_dir / "derived/reconstructed-netlist.json").exists())
+
+    def test_power_ground_short(self):
+        self.import_rows("R1,resistance,VCC_3V3,GND,0.1,ohm,power_off,short candidate\n")
         code, result = run_cli_inproc(["report", "--case-dir", str(self.case_dir), "--export-netlist"])
         self.assertEqual(code, 1)
         self.assertIn("power_ground_net_short_conflict", {e["code"] for e in result["integrity_errors"]})

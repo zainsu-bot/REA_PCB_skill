@@ -71,4 +71,4 @@ python -m unittest discover -s <SKILL_DIR>/ours/tests -v
 
 丝印或排针不明时查[桌面排查手册](ours/chip-and-port-triage.md)与`<UPSTREAM_DIR>/reverse-skill/skills/hardware-security/SKILL.md`。替代选型按`<UPSTREAM_DIR>/pcba-design-skills/.agents/skills/qualify-pcba-sourcing/references/substitution-gate.md`记录。
 
-联调测试直接加载正向核验器；默认从同级正向技能仓读取，也可设置 FORWARD_NETLIST_VERIFIER 指向该核验器脚本。使用 report --export-netlist 导出 parts 与 nets；原始连通分组和待复测蜂鸣对单独保留。
+联调测试通过子进程执行正向 check-netlist CLI；默认从同级正向技能仓读取，也可设置 FORWARD_NETLIST_VERIFIER 指向该核验器脚本。使用 report --export-netlist 导出 parts 与 nets；原始连通分组和待复测蜂鸣对和已装板低阻候选单独保留。

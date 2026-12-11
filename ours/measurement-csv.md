@@ -18,7 +18,8 @@ row_id,mode,probe_a,probe_b,value,unit,condition,note
 万用表蜂鸣档常在 `< 10 Ω ~ 50 Ω` 发声，采样电阻、`0 Ω` 跨接电阻、电感/磁珠绕组及低阻核电源轨极易被误判为直连同网：
 
 1. 当 `mode == "continuity"` 且读数为导通（`beep`、`buzz`、`short`、`pass` 或数值 `<= 50.0`）时，CLI 自动打标 `flags: ["parallel_or_low_ohm_check_required"]` 且置 `net_merge_allowed_alone: false`，绝不自动合并网络。
-2. `report` 强核：若本板 `pin_net` 的 `verified` 断言仅依赖带 `parallel_or_low_ohm_check_required` 的蜂鸣记录（无本板走线照片，也无扣除表笔线阻后的毫欧级 `resistance` / 上电 `voltage` 消歧证据），直接拦截报错 `continuity_only_parallel_check_unresolved`。
+2. 测量支持已核实的引脚网络时，引用原始 CSV 对应的 MS 行号，两端须与器件引脚和网络名一致，允许交换表笔。相同两端的电阻读数为 OL 时，该行与连接断言矛盾。
+3. 在确认元件未装且仅测裸板铜连时填写 `condition=bare_board`。电阻值在 0 至 1 Ω（含端点，支持 Ω、ohm、mΩ、mohm）才作为连通证据。已装板低阻路径列入 `unconfirmed_resistance_pairs`，可用本板走线照片独立支持引脚网络断言。蜂鸣和等电压本身均不足以确认同网。
 
 ## 三、高压安全前提
 
