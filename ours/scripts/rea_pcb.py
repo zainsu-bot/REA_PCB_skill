@@ -2032,6 +2032,15 @@ def validate_and_evaluate(
         )
 
     netlist = reconstruct_netlist(claim_list, meas_list, comp_list)
+    # A registered bare-board open contradicts even an indirectly reconstructed connection.
+    group_by_node = {node: idx for idx, group in enumerate(netlist["net_groups"]) for node in group}
+    for row in meas_list:
+        if (row.get("subject") == "target_board" and row.get("mode") == "resistance"
+                and row.get("value") == "OL" and str(row.get("condition", "")).strip().lower() == "bare_board"):
+            a, b = row.get("probe_a"), row.get("probe_b")
+            if a in group_by_node and group_by_node[a] == group_by_node.get(b):
+                add_err("bare_board_open_conflict", f"{row.get('meas_id')}: open circuit between connected endpoints {a} and {b}.")
+
     inspected_groups = [*netlist["net_groups"]]
     for pair in netlist["unconfirmed_resistance_pairs"]:
         inspected_groups.append([pair["probe_a"], pair["probe_b"]])

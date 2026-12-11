@@ -723,8 +723,8 @@ class TestTwoDimensionalEvidenceSubjectIsolationAndGates(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse((self.case_dir / "derived/reconstructed-netlist.json").exists())
 
-    def import_rows(self, records):
-        csv_file = self.incoming / "extra.csv"
+    def import_rows(self, records, filename="extra.csv"):
+        csv_file = self.incoming / filename
         csv_file.write_text("row_id,mode,probe_a,probe_b,value,unit,condition,note\n" + records, encoding="utf8")
         code, result = run_cli_inproc(["import", "--case-dir", str(self.case_dir), "--csv", str(csv_file)])
         self.assertEqual(code, 0, result)
@@ -750,6 +750,15 @@ class TestTwoDimensionalEvidenceSubjectIsolationAndGates(unittest.TestCase):
         self.assertEqual([r["meas_id"] for r in exported["unconfirmed_resistance_pairs"]], ["MS-004"])
         self.assertEqual(exported["quarantined_continuity_pairs"],
                          [dict(meas_id="MS-001", probe_a="U1.1", probe_b="J1.4")])
+
+    def test_unreferenced_open_conflicts_with_export(self):
+        self.export_fixture()
+        for endpoints, expected in (("J2.2,J2.3", 0), ("GND,U1.1", 1)):
+            self.import_rows(f"OPEN,resistance,{endpoints},OL,ohm,bare_board,test open", f"open-{expected}.csv")
+            code, result = run_cli_inproc(["report", "--case-dir", str(self.case_dir), "--export-netlist"])
+            self.assertEqual(code, expected, result)
+            if expected:
+                self.assertIn("bare_board_open_conflict", {e["code"] for e in result["integrity_errors"]})
 
     def test_forward_netlist_cli_handoff(self):
         script = Path(os.environ.get("FORWARD_NETLIST_VERIFIER",
