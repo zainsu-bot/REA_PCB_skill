@@ -767,10 +767,41 @@ class TestTwoDimensionalEvidenceSubjectIsolationAndGates(unittest.TestCase):
             if "FORWARD_NETLIST_VERIFIER" in os.environ:
                 self.fail(f"Configured verifier missing: {script}")
             self.skipTest("Install the forward verifier or set FORWARD_NETLIST_VERIFIER")
-        run = subprocess.run([sys.executable, "-B", str(script), "check-netlist", "--netlist",
-                              str(self.export_fixture())], capture_output=True, text=True)
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertTrue(json.loads(run.stdout)["ok"])
+        exported = self.export_fixture()
+        dossier_path = self.case_dir / "hardware-dossier.json"
+        valid_dossier = dossier_path.read_bytes()
+        archived = self.incoming / "old-export.json"
+        archived.write_bytes(exported.read_bytes())
+        ordinary = self.incoming / "ordinary.json"
+        graph = json.loads(archived.read_bytes())
+        ordinary.write_text(json.dumps({k: graph[k] for k in ("parts", "nets")}), encoding="utf8")
+
+        def handoff(netlist, expected, reference=None):
+            args = [sys.executable, "-B", str(script), "check-netlist", "--netlist", str(netlist)]
+            if reference:
+                args.extend(["--reference-netlist", str(reference)])
+            run = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+            self.assertEqual(json.loads(run.stdout)["ok"], expected == 0)
+
+        report = ["report", "--case-dir", str(self.case_dir), "--export-netlist"]
+        handoff(ordinary, 0, exported)
+        handoff(exported, 0)
+        self.import_rows("OPEN,resistance,GND,U1.1,OL,ohm,bare_board,test open", "open.csv")
+        code, result = run_cli_subproc(report)
+        self.assertEqual(code, 1, result)
+        self.assertIn("bare_board_open_conflict", {e["code"] for e in result["integrity_errors"]})
+        self.assertFalse(exported.exists())
+        handoff(exported, 1)
+        handoff(ordinary, 1, archived)
+        exported.write_bytes(archived.read_bytes())
+        handoff(exported, 1)
+        handoff(ordinary, 0)
+        dossier_path.write_bytes(valid_dossier)
+        code, result = run_cli_subproc(report)
+        self.assertEqual(code, 0, result)
+        handoff(ordinary, 0, exported)
+        handoff(exported, 0)
 
     def test_verified_pin_requires_matching_electrical_proof(self):
         self.import_rows("R1,resistance,J2.2,J2.3,OL,ohm,bare_board,unrelated\n"

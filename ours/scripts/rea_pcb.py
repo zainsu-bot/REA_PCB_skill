@@ -2387,6 +2387,36 @@ def render_hardware_md(dossier: Dict[str, Any], eval_res: Dict[str, Any]) -> str
     return "\n".join(lines).rstrip() + "\n"
 
 
+NETLIST_OUTPUT = "derived/reconstructed-netlist.json"
+HANDOFF_RECEIPT = "derived/netlist-handoff.json"
+
+
+def run_case_command(command, args):
+    """Serialize publishers and retire the previous handoff before processing new input."""
+    case_dir = resolve_case_dir(args.case_dir)
+    case_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = resolve_safe_write_path(case_dir, ".rea-case.lock")
+    if lock_path != case_dir / ".rea-case.lock":
+        raise PathSecurityError("Case lock must not be redirected.")
+    with lock_path.open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ReaPcbError("case_busy", "Another case operation is active.") from exc
+        for name in (HANDOFF_RECEIPT, NETLIST_OUTPUT):
+            path = resolve_safe_write_path(case_dir, name)
+            if path != case_dir / name:
+                raise PathSecurityError("Netlist handoff path must not be redirected.")
+            path.unlink(missing_ok=True)
+        return command(args)
+
+
 def cmd_report(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     case_dir = resolve_case_dir(args.case_dir)
     dossier = load_dossier(case_dir)
@@ -2407,14 +2437,10 @@ def cmd_report(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     out_path = resolve_safe_write_path(case_dir, out_rel, allow_in_originals=False)
 
     eval_res = validate_and_evaluate(case_dir, dossier, goal=goal, gate=gate)
-    if args.export_netlist:
-        export = resolve_safe_write_path(case_dir, "derived/reconstructed-netlist.json", allow_in_originals=False)
-        if export == out_path:
-            raise ReaPcbError("output_collision", "Report and netlist require distinct output paths.")
-        if eval_res["integrity_ok"]:
-            if not eval_res["netlist"]["nets"]:
-                raise ReaPcbError("empty_netlist", "Export requires at least one connected component pin.")
-            atomic_write_json(case_dir, export, eval_res["netlist"])
+    export = resolve_safe_write_path(case_dir, NETLIST_OUTPUT)
+    if out_path in (export, case_dir / HANDOFF_RECEIPT, case_dir / ".rea-case.lock",
+                    case_dir / "hardware-dossier.json"):
+        raise ReaPcbError("output_collision", "Report requires a distinct output path.")
     md_text = render_hardware_md(dossier, eval_res)
     atomic_write_bytes(case_dir, out_rel, md_text.encode("utf-8"))
 
@@ -2435,6 +2461,14 @@ def cmd_report(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         "warnings": eval_res["warnings"],
         "handoff_ready_for_forward_design": bool(gate == "functional_reproduction" and ok),
     }
+    if ok and args.export_netlist:
+        if not eval_res["netlist"]["nets"]:
+            raise ReaPcbError("empty_netlist", "Export requires at least one connected component pin.")
+        atomic_write_json(case_dir, export, dict(eval_res["netlist"], rea_handoff_version=1))
+        atomic_write_json(case_dir, HANDOFF_RECEIPT, {
+            "netlist_sha256": sha256_file(export),
+            "dossier_sha256": sha256_file(case_dir / "hardware-dossier.json"),
+        })
     return exit_code, summary
 
 
@@ -2520,7 +2554,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     }
     token = _cache_override.set(args.upstream_dir)
     try:
-        code, payload = dispatch[args.subcommand](args)
+        command = dispatch[args.subcommand]
+        code, payload = command(args) if args.subcommand == "verify-upstream" else run_case_command(command, args)
         print(json.dumps(payload, ensure_ascii=False))
         return code
     except ReaPcbError as exc:
