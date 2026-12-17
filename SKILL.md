@@ -11,7 +11,8 @@ description: >-
 
 ## 一、按材料路由上游技能与本仓补丁
 
-首次使用运行 `python <SKILL_DIR>/ours/scripts/sync_upstream.py`。<UPSTREAM_DIR> 默认为技能目录同级的 .rea-pcb-upstream，可用 REA_PCB_UPSTREAM_DIR 或 --upstream-dir 指定。开工前先运行 `verify-upstream` 确认上游底座未被篡改，再按手头材料选用对应模块（**严禁修改 `<UPSTREAM_DIR>` 内任何文件**）。若需在本机既有目录中寻源参考资料包，先列顶层候选目录，按主控/关键芯片型号词根及 EDA 工程扩展名（`.PrjPcb/.SchDoc/.PcbDoc/.dsn/.epro2/.eprj3/.kicad_pro`）定向定位，严禁拿宽泛功能词做全盘递归内容扫描：
+首次使用运行 `python <SKILL_DIR>/ours/scripts/sync_upstream.py`。<UPSTREAM_DIR> 默认为技能目录同级的 .rea-pcb-upstream，可用 REA_PCB_UPSTREAM_DIR 或 --upstream-dir 指定。开工前先运行 `verify-upstream` 确认上游底座未被篡改，再按手头材料选用对应模块（**严禁修改 `<UPSTREAM_DIR>` 内任何文件**）。
+若需在本机既有目录中寻源参考资料包，先列顶层候选目录，按主控/关键芯片型号词根及 EDA 工程扩展名（`.PrjPcb/.SchDoc/.PcbDoc/.dsn/.epro2/.eprj3/.kicad_pro`）定向定位，严禁拿宽泛功能词做全盘递归内容扫描：
 
 | 输入材料 / 当前任务 | 调用目标 | 职责边界 |
 |---|---|---|

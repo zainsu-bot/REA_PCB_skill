@@ -36,7 +36,7 @@
 | 规则代号 | 确定性判据 | 拦截错误码 |
 |---|---|---|
 | `R-REF` | 所有被引用的 `EV-xxx`、`MS-xxx`、`VW-xxx`、`comp_id`、`claim_id`、`sub_id` 必须存在且无重复；`originals/` 文件哈希须与登记一致。 | `dangling_reference` / `tampered_original` |
-| `R-SUBJECT` | **待测板板级事实隔离**：凡 `claim.subject == "target_board"` 且 `status == "verified"` 的板级断言（`pin_net`、`power_rail`、`rail_value`、`interface_pinout`、`clock_boot`、`dimension_mm`、`board_dimension`、`netlist`、`layer_copper` 等，不含纯芯片封装定义 `ic_pinout_def` 與纯需求指标），其 `evidence_ids` 中**至少须包含 1 项 `subject == "target_board"` 且 `source_type in {"photo", "measurement"}` 的本板实物证据**。单凭 `reference_project:*`（相似 `.epro2`）或 `datasheet_generic:*` 强标为本板 `verified` 一律报错拦截！ | `missing_target_board_physical_evidence` / `datasheet_only_board_claim` |
+| `R-SUBJECT` | **待测板板级事实隔离**：凡 `subject == "target_board"` 且 `status == "verified"` 的板级断言（除纯封装定义 `ic_pinout_def` 与纯需求指标外），其 `evidence_ids` **至少须含 1 项本板实物 `photo` 或 `measurement`**；单凭 `reference_project:*` 或 `datasheet_generic:*` 标为 `verified` 一律拦截。 | `missing_target_board_physical_evidence` / `datasheet_only_board_claim` |
 | `R-PIN-NET` | 本板 `pin_net` 标为 `verified` 须同时具备：① 对应元件 `status == "verified"`（型号明确）；② `pin1_status == "verified"`；③ 含本板 `photo` 或无并联歧义的 `measurement`（禁止单靠带 `parallel_or_low_ohm_check_required` 的蜂鸣导通记录）。 | `unverified_pin_net_prerequisite` / `continuity_only_parallel_check_unresolved` |
 | `R-MM-CAL` | `board_meta.dimensions_mm` 非空数值或 `dimension_mm` / `board_dimension` 断言，必须绑定 `subject == "target_board"` 的实测证据或 `scale_mm_per_px > 0` 的已标定照片。 | `uncalibrated_mm_dimension` |
 

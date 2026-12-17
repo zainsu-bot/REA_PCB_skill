@@ -1424,6 +1424,8 @@ class TestRepositoryCleanlinessAndIsolation(unittest.TestCase):
         link_pat = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
         for md_file in [REPO_ROOT / "SKILL.md", REPO_ROOT / "README.md", *(OURS_DIR.glob("*.md"))]:
             content = md_file.read_text(encoding="utf-8")
+            for line in content.splitlines():
+                self.assertLessEqual(len(line), 350, str(md_file))
             for target in link_pat.findall(content):
                 if target.startswith(("http://", "https://", "#")):
                     continue
