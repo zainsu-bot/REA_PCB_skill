@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive unittest suite for REA-PCB thin-router + locked-upstream + ours-patch architecture."""
+"""Comprehensive unittest suite for REA-PCB thin-router + versioned upstream + evidence architecture."""
 
 from __future__ import annotations
 
@@ -20,10 +20,10 @@ from typing import Any, Dict, Sequence, Tuple
 
 from PIL import Image, ImageDraw
 
-# <REPO_ROOT>/ours/tests/test_rea_pcb.py -> parents[2] is <REPO_ROOT>
-REPO_ROOT = Path(__file__).resolve().parents[2]
-OURS_DIR = REPO_ROOT / "ours"
-SCRIPTS_DIR = OURS_DIR / "scripts"
+# <REPO_ROOT>/tests/test_rea_pcb.py -> parents[1] is <REPO_ROOT>
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REFS = REPO_ROOT / "references"
+SCRIPTS_DIR = REPO_ROOT / "scripts"
 CLI_SCRIPT = SCRIPTS_DIR / "rea_pcb.py"
 CACHE_DIR = Path(os.environ.get("REA_PCB_UPSTREAM_DIR", REPO_ROOT.parent / ".rea-pcb-upstream"))
 UPSTREAM_PARSE_EPRO2 = CACHE_DIR / "hw-review" / "parse_epro2.py"
@@ -113,7 +113,7 @@ def make_synthetic_reference_epro2(dest: Path) -> None:
         zf.writestr("ref_board.epru", "\n".join(epru_lines) + "\n")
 
 
-class TestUpstreamLockVerification(unittest.TestCase):
+class TestUpstreamVerification(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_root = Path(tempfile.mkdtemp(prefix="rea_pcb_uplock_"))
 
@@ -124,7 +124,7 @@ class TestUpstreamLockVerification(unittest.TestCase):
 
         shutil.rmtree(self.tmp_root, onerror=_clear_ro)
 
-    def test_real_upstream_matches_ours_lockfile(self) -> None:
+    def test_real_upstream_matches_manifest(self) -> None:
         code, res = run_cli_subproc(["verify-upstream"])
         self.assertEqual(code, 0, msg=f"verify-upstream failed: {res}")
         self.assertTrue(res["ok"])
@@ -138,36 +138,16 @@ class TestUpstreamLockVerification(unittest.TestCase):
         self.assertEqual({p.name for p in upstream.iterdir()}, {".git", "LICENSE", "skills"})
         self.assertEqual({p.name for p in (upstream / "skills").iterdir()}, {"hardware-security"})
 
-    def test_verify_upstream_detects_tampering_extra_file_missing_file_and_bad_commit(self) -> None:
+    def test_verify_upstream_detects_tampering_extra_file_missing_file_and_wrong_origin(self) -> None:
         fake_root = self.tmp_root / "sandbox_skill"
         (fake_root / "upstream").mkdir(parents=True)
-        (fake_root / "ours").mkdir(parents=True)
 
         src_hw = CACHE_DIR / "hw-review"
         dst_hw = fake_root / "upstream" / "hw-review"
         shutil.copytree(src_hw, dst_hw)
-        head = subprocess.check_output(["git", "-C", str(dst_hw), "rev-parse", "HEAD"], text=True).strip()
-        files_map: Dict[str, str] = {}
-        for p in sorted(dst_hw.rglob("*")):
-            if p.is_file() and ".git" not in p.relative_to(dst_hw).parts:
-                files_map[p.relative_to(dst_hw).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
-
-        lock_path = fake_root / "ours" / "upstream.lock"
-        base_lock = {
-            "schema_version": "1.0",
-            "repos": [
-                {
-                    "name": "hw-review",
-                    "rel_dir": "upstream/hw-review",
-                    "repo_url": "https://github.com/ericshang98/hw-review.git",
-                    "license": "MIT",
-                    "license_rel_path": "LICENSE",
-                    "commit_sha": head,
-                    "files": files_map,
-                }
-            ],
-        }
-        lock_path.write_text(json.dumps(base_lock, indent=2), encoding="utf-8")
+        manifest = json.loads((REPO_ROOT / "upstream.json").read_bytes())
+        manifest["repos"] = [r for r in manifest["repos"] if r["name"] == "hw-review"]
+        (fake_root / "upstream.json").write_text(json.dumps(manifest), encoding="utf8")
 
         # Baseline clean sandbox passes
         code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root), "--upstream-dir", str(fake_root / "upstream")])
@@ -195,20 +175,56 @@ class TestUpstreamLockVerification(unittest.TestCase):
         self.assertIn("dirty_worktree", issue_codes)
         readme_f.write_bytes(orig_bytes)
 
-        # 3. Missing locked file
+        # 3. Missing tracked file
         readme_f.unlink()
         code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root), "--upstream-dir", str(fake_root / "upstream")])
         self.assertEqual(code, 1)
-        self.assertIn("missing_locked_file", {i["code"] for i in res["issues"]})
+        self.assertIn("missing_tracked_file", {i["code"] for i in res["issues"]})
         readme_f.write_bytes(orig_bytes)
 
-        # 4. Commit SHA mismatch
-        bad_lock = json.loads(json.dumps(base_lock))
-        bad_lock["repos"][0]["commit_sha"] = "0" * 40
-        lock_path.write_text(json.dumps(bad_lock, indent=2), encoding="utf-8")
-        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root), "--upstream-dir", str(fake_root / "upstream")])
+        rea_pcb.upstream_git(dst_hw, "remote", "set-url", "origin", "https://github.com/example/wrong.git")
+        code, res = run_cli_inproc(["verify-upstream", "--repo-root", str(fake_root),
+                                    "--upstream-dir", str(fake_root / "upstream")])
         self.assertEqual(code, 1)
-        self.assertIn("commit_mismatch", {i["code"] for i in res["issues"]})
+        self.assertIn("origin_mismatch", {i["code"] for i in res["issues"]})
+
+    def test_unpinned_update_history_and_preflight(self):
+        import sync_upstream
+        git = rea_pcb.upstream_git
+        source = self.tmp_root.resolve() / "source"
+        cache = self.tmp_root.resolve() / "cache"
+        source.mkdir()
+        cache.mkdir()
+        git(source, "init", "-q")
+        git(source, "config", "user.name", "Test")
+        git(source, "config", "user.email", "test@example.invalid")
+        spec = dict(name="example", repo_url=source.as_uri(), sparse_paths=["/LICENSE", "/SKILL.md"],
+                    skill_entry_rel_path="SKILL.md", license_rel_path="LICENSE", required_files=[])
+        repo = cache / spec["name"]
+        (source / "LICENSE").write_text("test")
+        (source / "SKILL.md").write_text("original")
+        git(source, "add", ".")
+        git(source, "commit", "-qm", "initial")
+        sync_upstream.sync(cache, spec, False)
+        first = git(repo, "rev-parse", "HEAD")
+        (source / "SKILL.md").write_text("updated")
+        git(source, "commit", "-qam", "next")
+        sync_upstream.sync(cache, spec, False)
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), first)
+        sync_upstream.sync(cache, spec, True)
+        second = git(source, "rev-parse", "HEAD")
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), second)
+        history = (repo / ".git/rea-versions.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["commit_sha"] for line in history], [first, second])
+        (source / "SKILL.md").unlink()
+        git(source, "commit", "-qam", "missing required entry")
+        with self.assertRaisesRegex(ValueError, "missing_required_file"):
+            sync_upstream.sync(cache, spec, True)
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), second)
+        (repo / "SKILL.md").write_text("local changes")
+        with self.assertRaisesRegex(ValueError, "dirty_worktree"):
+            sync_upstream.sync(cache, spec, True)
+        self.assertEqual((repo / "SKILL.md").read_text(), "local changes")
 
 
 class TestPathSecurityAndPortability(unittest.TestCase):
@@ -240,7 +256,7 @@ class TestPathSecurityAndPortability(unittest.TestCase):
     def test_reject_skill_repo_and_global_skills_as_case_dir(self) -> None:
         for forbidden_dir in (
             REPO_ROOT,
-            REPO_ROOT / "ours",
+            REFS, SCRIPTS_DIR, REPO_ROOT / "agents",
             *(Path.home()/sub/"rogue-case" for sub in (".codex/skills",".gemini/config",".claude/skills")),
             CACHE_DIR / "hw-review",
             Path.home() / ".agents" / "skills" / "rea-pcb",
@@ -762,7 +778,7 @@ class TestTwoDimensionalEvidenceSubjectIsolationAndGates(unittest.TestCase):
 
     def test_forward_netlist_cli_handoff(self):
         script = Path(os.environ.get("FORWARD_NETLIST_VERIFIER",
-                      REPO_ROOT.parent/"PCB_Plus_skill"/"ours/scripts/verify_pcb_plus.py"))
+                      REPO_ROOT.parent/"PCB_Plus_skill"/"scripts/verify_pcb_plus.py"))
         if not script.is_file():
             if "FORWARD_NETLIST_VERIFIER" in os.environ:
                 self.fail(f"Configured verifier missing: {script}")
@@ -1391,9 +1407,9 @@ class TestCrossUpstreamReferenceEpro2AndRecoveryGranularity(unittest.TestCase):
 
 class TestRepositoryCleanlinessAndIsolation(unittest.TestCase):
     def test_clean_root_layout_valid_links_and_zero_external_coupling(self) -> None:
-        # 1. Root directory must ONLY contain .git, .gitignore, SKILL.md, README.md, upstream, ours
+        # Development tree excludes dependency checkouts and release artifacts.
         actual_root_entries = {p.name for p in REPO_ROOT.iterdir()}
-        expected_root_entries = {".git", ".gitignore", "SKILL.md", "README.md", "ours"}
+        expected_root_entries = {".git", ".gitignore", "SKILL.md", "README.md", "references", "agents", "scripts", "tests", "upstream.json"}
         self.assertEqual(actual_root_entries, expected_root_entries)
 
         self.assertEqual(list(REPO_ROOT.rglob("SKILL.md")), [REPO_ROOT/"SKILL.md"])
@@ -1402,12 +1418,16 @@ class TestRepositoryCleanlinessAndIsolation(unittest.TestCase):
         required_files = [
             REPO_ROOT / "SKILL.md",
             REPO_ROOT / "README.md",
-            OURS_DIR / "upstream.lock",
-            OURS_DIR / "evidence-and-gates.md",
-            OURS_DIR / "measurement-csv.md",
-            OURS_DIR / "re-tools.md",
-            OURS_DIR / "chip-and-port-triage.md",
-            OURS_DIR / "scripts" / "rea_pcb.py",
+            REPO_ROOT / "upstream.json",
+            REFS / "evidence.md",
+            REFS / "reconstruction.md",
+            REFS / "handoff.md",
+            REPO_ROOT / "agents/research.md",
+            SCRIPTS_DIR / "sync_upstream.py",
+            REFS / "measurement.md",
+            REFS / "tools.md",
+            REFS / "identification.md",
+            REPO_ROOT / "scripts" / "rea_pcb.py",
             CACHE_DIR / "hw-review" / "SKILL.md",
             CACHE_DIR / "hw-review" / "parse_epro2.py",
             CACHE_DIR / "pcba-design-skills" / ".agents" / "skills" / "design-and-review-circuit" / "SKILL.md",
@@ -1417,12 +1437,12 @@ class TestRepositoryCleanlinessAndIsolation(unittest.TestCase):
             self.assertTrue(req.is_file(), f"Missing required file: {req}")
 
         skill_md = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
-        re_tools_md = (OURS_DIR / "re-tools.md").read_text(encoding="utf-8")
+        re_tools_md = (REFS / "tools.md").read_text(encoding="utf-8")
         self.assertTrue(skill_md.startswith("---\nname: rea-pcb\n"))
 
-        # 2. Check relative markdown links in SKILL.md, README.md, and ours/*.md resolve on disk
+        # 2. Check relative markdown links in SKILL.md, README.md, and all runtime guides resolve on disk
         link_pat = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-        for md_file in [REPO_ROOT / "SKILL.md", REPO_ROOT / "README.md", *(OURS_DIR.glob("*.md"))]:
+        for md_file in [REPO_ROOT / "SKILL.md", REPO_ROOT / "README.md", *REFS.glob("*.md"), *(REPO_ROOT / "agents").glob("*.md")]:
             content = md_file.read_text(encoding="utf-8")
             for line in content.splitlines():
                 self.assertLessEqual(len(line), 350, str(md_file))
@@ -1458,7 +1478,8 @@ class TestRepositoryCleanlinessAndIsolation(unittest.TestCase):
             REPO_ROOT / ".gitignore",
             REPO_ROOT / "SKILL.md",
             REPO_ROOT / "README.md",
-            *(p for p in OURS_DIR.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.resolve() != Path(__file__).resolve()),
+            REPO_ROOT / "upstream.json",
+            *(p for folder in (REFS, SCRIPTS_DIR, REPO_ROOT / "agents", REPO_ROOT / "tests") for p in folder.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.resolve() != Path(__file__).resolve()),
         ]
         for path in authored_files:
             text = path.read_text(encoding="utf-8")

@@ -21,9 +21,9 @@ from contextvars import ContextVar
 
 SCHEMA_VERSION = "1.0"
 
-# <SKILL_ROOT>/ours/scripts/rea_pcb.py -> parents[2] is <SKILL_ROOT>
-SKILL_ROOT = Path(__file__).resolve().parents[2]
-LEXICAL_SKILL_ROOT = Path(os.path.abspath(__file__)).parents[2]
+# <SKILL_ROOT>/scripts/rea_pcb.py -> parents[1] is <SKILL_ROOT>
+SKILL_ROOT = Path(__file__).resolve().parents[1]
+LEXICAL_SKILL_ROOT = Path(os.path.abspath(__file__)).parents[1]
 _cache_override = ContextVar("upstream_dir", default=None)
 
 
@@ -505,127 +505,130 @@ def parse_recovery_scope_arg(raw_scope: str) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-def cmd_verify_upstream(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
-    repo_root = Path(args.repo_root).resolve(strict=False) if args.repo_root else SKILL_ROOT
-    lock_path = Path(args.lock_file).resolve(strict=False) if args.lock_file else (repo_root / "ours" / "upstream.lock")
-
-    if not lock_path.is_file():
-        raise ReaPcbError("missing_upstream_lock", f"Upstream lockfile not found: '{lock_path}'.")
-
+def upstream_specs(path):
     try:
-        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ReaPcbError("invalid_upstream_lock", f"Invalid JSON in upstream.lock: {exc}") from exc
+        specs = json.loads(path.read_bytes())["repos"]
+        if not isinstance(specs, list) or not specs:
+            raise ValueError("empty dependency list")
+        names = set()
+        for spec in specs:
+            name = spec["name"]
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name.casefold() in names:
+                raise ValueError(f"invalid or duplicate dependency {name}")
+            names.add(name.casefold())
+            if not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+\.git", spec["repo_url"]):
+                raise ValueError(f"invalid repository URL for {name}")
+            for key in ("required_files", "sparse_paths"):
+                if not isinstance(spec[key], list):
+                    raise ValueError(key)
+            for rel in [spec["license_rel_path"], spec["skill_entry_rel_path"], *spec["required_files"],
+                        *(f.removeprefix("/") for f in spec["sparse_paths"])]:
+                if not rel or any(part in ("", ".", "..", ".git") for part in rel.split("/")) or re.search(r"[:\\*?]", rel):
+                    raise ValueError(f"invalid dependency path: {rel}")
+        return specs
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ReaPcbError("invalid_upstream_manifest", f"{path}: {exc}") from exc
 
-    repos_spec = lock_data.get("repos")
-    if not isinstance(repos_spec, list) or not repos_spec:
-        raise ReaPcbError("invalid_upstream_lock", "upstream.lock must contain a non-empty 'repos' array.")
 
-    issues: List[Dict[str, str]] = []
-    verified_repos: List[Dict[str, Any]] = []
+def upstream_git(folder, *args):
+    return subprocess.check_output(["git", "--no-optional-locks", "-C", str(folder), *args],
+                                   stderr=subprocess.PIPE, text=True, encoding="utf8", timeout=120).strip()
 
-    def add_issue(repo_name: str, code: str, message: str) -> None:
-        issues.append({"repo": repo_name, "code": code, "message": message})
 
-    upstream_dir = cache_path(getattr(args, "upstream_dir", None), repo_root).resolve()
-    if not upstream_dir.is_dir():
-        add_issue("upstream", "missing_upstream_dir", f"upstream/ directory missing at '{upstream_dir}'.")
-        return 1, {"ok": False, "action": "verify-upstream", "lock_file": str(lock_path), "verified_repos": [], "issues": issues}
+def inspect_checkout(folder, spec):
+    """Verify selected files against the current commit, never a bundled version pin."""
+    issues = []
+    def issue(code, message):
+        issues.append(dict(repo=spec["name"], code=code, message=message))
 
-    expected_top_dirs = {Path(str(sp.get("rel_dir", ""))).name for sp in repos_spec if sp.get("rel_dir")}
-    for child in sorted(upstream_dir.iterdir(), key=lambda p: p.name):
-        if child.name not in expected_top_dirs:
-            add_issue(child.name, "unexpected_upstream_entry", f"Unexpected entry in upstream/: '{child.name}'.")
-
-    for sp in repos_spec:
-        name = str(sp.get("name", "")).strip() or "unknown"
-        expected_sha = str(sp.get("commit_sha", "")).strip()
-        lic_rel = str(sp.get("license_rel_path", "LICENSE")).strip()
-        locked_files = sp.get("files")
-        if not isinstance(locked_files, dict) or not locked_files:
-            add_issue(name, "invalid_locked_files", f"Repo '{name}' has empty or invalid files map in upstream.lock.")
+    if (not (folder / ".git").is_dir() or folder.resolve() != folder
+            or (folder / ".git").resolve() != folder / ".git"):
+        issue("missing_upstream_repo", str(folder))
+        return None, issues
+    head = upstream_git(folder, "rev-parse", "--verify", "HEAD^{commit}")
+    if upstream_git(folder, "remote", "get-url", "origin") != spec["repo_url"]:
+        issue("origin_mismatch", str(folder))
+    status = upstream_git(folder, "status", "--porcelain", "--untracked-files=all")
+    if status:
+        issue("dirty_worktree", status)
+    paths = [f.lstrip("/") for f in spec["sparse_paths"]]
+    tree = upstream_git(folder, "ls-tree", "-rz", head, "--", *paths)
+    expected = {}
+    for row in tree.split("\0"):
+        if not row:
             continue
+        meta, rel = row.split("\t", 1)
+        mode, kind, oid = meta.split()
+        if kind != "blob" or mode not in ("100644", "100755"):
+            issue("unsupported_upstream_entry", rel)
+        expected[rel] = oid
+    for rel in [spec["license_rel_path"], spec["skill_entry_rel_path"], *spec["required_files"]]:
+        f = folder / rel
+        if rel not in expected or f.resolve() != f or not f.is_file() or not f.stat().st_size:
+            issue("missing_required_file", rel)
+    actual = set()
+    for root, dirs, files in os.walk(folder):
+        for d in dirs.copy():
+            child = Path(root) / d
+            if child == folder / ".git":
+                dirs.remove(d)
+            elif child.resolve() != child:
+                dirs.remove(d)
+                issue("unexpected_extra_file", str(child))
+        for name in files:
+            f = Path(root) / name
+            rel = f.relative_to(folder).as_posix()
+            if f.resolve() != f or rel not in expected:
+                issue("unexpected_extra_file", rel)
+            else:
+                actual.add(rel)
+    for rel in sorted(set(expected) - actual):
+        issue("missing_tracked_file", rel)
+    # Read all selected Git blobs in one process, including files hidden by skip-worktree.
+    blobs = subprocess.run(["git", "-C", str(folder), "cat-file", "--batch"],
+                           input="".join(f"{oid}\n" for oid in expected.values()).encode(),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=120).stdout
+    offset = 0
+    hashes = {}
+    for rel, oid in expected.items():
+        end = blobs.index(b"\n", offset)
+        size = int(blobs[offset:end].split()[2])
+        original = blobs[end+1:end+1+size]
+        offset = end + size + 2
+        if rel in actual:
+            content = (folder / rel).read_bytes()
+            if content != original and (b"\x00" in original or content != original.replace(b"\n", b"\r\n")):
+                issue("sha256_mismatch", rel)
+            hashes[rel] = hashlib.sha256(content).hexdigest()
+    digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+    record = dict(name=spec["name"], repo_url=spec["repo_url"], commit_sha=head,
+                  checked_files=len(hashes), files_sha256=digest)
+    return record, issues
 
-        rdir = upstream_dir / name
-        if not rdir.is_dir() or not (rdir / ".git").exists():
-            add_issue(name, "missing_upstream_repo", f"Locked upstream repository missing or not a git checkout: '{rdir}'.")
-            continue
 
-        # 1. Check git HEAD commit SHA
-        head_proc = subprocess.run(
-            ["git", "-C", str(rdir), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        actual_head = head_proc.stdout.strip()
-        if head_proc.returncode != 0 or actual_head != expected_sha:
-            add_issue(
-                name,
-                "commit_mismatch",
-                f"Expected HEAD '{expected_sha}', got '{actual_head or head_proc.stderr.strip()}'.",
-            )
-
-        # 2. Check git worktree cleanliness
-        st_proc = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(rdir), "status", "--porcelain", "--untracked-files=all"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        if st_proc.returncode != 0 or st_proc.stdout.strip():
-            add_issue(
-                name,
-                "dirty_worktree",
-                f"Upstream repo '{name}' has dirty git status: {st_proc.stdout.strip() or st_proc.stderr.strip()}",
-            )
-
-        # 3. Check LICENSE presence
-        lic_path = rdir / Path(*PurePosixPath(lic_rel).parts)
-        if not lic_path.is_file() or lic_path.stat().st_size == 0:
-            add_issue(name, "missing_license", f"Missing or empty LICENSE file '{lic_rel}' in '{name}'.")
-
-        # 4. Exact file-by-file SHA-256 comparison (missing, modified, and unexpected extra files)
-        disk_files: Dict[str, str] = {}
-        for p in sorted(rdir.rglob("*")):
-            if not p.is_file():
-                continue
-            rel_parts = p.relative_to(rdir)
-            if ".git" in rel_parts.parts:
-                continue
-            disk_files[rel_parts.as_posix()] = sha256_file(p)
-
-        for rel_f, exp_fsha in sorted(locked_files.items()):
-            if rel_f not in disk_files:
-                add_issue(name, "missing_locked_file", f"Locked file missing on disk: '{rel_f}'.")
-            elif disk_files[rel_f] != exp_fsha:
-                add_issue(
-                    name,
-                    "sha256_mismatch",
-                    f"SHA-256 mismatch on '{rel_f}': expected {exp_fsha[:12]}..., got {disk_files[rel_f][:12]}...",
-                )
-
-        for rel_f in sorted(set(disk_files.keys()) - set(locked_files.keys())):
-            add_issue(name, "unexpected_extra_file", f"Unregistered extra file in upstream '{name}': '{rel_f}'.")
-
-        verified_repos.append(
-            {
-                "name": name,
-                "commit_sha": actual_head,
-                "checked_files": len(disk_files),
-            }
-        )
-
-    ok = len(issues) == 0
-    return (0 if ok else 1), {
-        "ok": ok,
-        "action": "verify-upstream",
-        "lock_file": str(lock_path),
-        "verified_repos": verified_repos,
-        "issues": issues,
-    }
+def cmd_verify_upstream(args):
+    root = Path(args.repo_root).resolve() if args.repo_root else SKILL_ROOT
+    manifest = Path(args.manifest).resolve() if args.manifest else root / "upstream.json"
+    specs = upstream_specs(manifest)
+    cache = cache_path(args.upstream_dir, root).resolve()
+    issues, verified = [], []
+    if not cache.is_dir():
+        issues.append(dict(repo="upstream", code="missing_upstream_dir", message=str(cache)))
+    else:
+        names = {spec["name"] for spec in specs}
+        for path in cache.iterdir():
+            if path.name not in names:
+                issues.append(dict(repo=path.name, code="unexpected_upstream_entry", message=str(path)))
+        for spec in specs:
+            try:
+                record, errors = inspect_checkout(cache / spec["name"], spec)
+                issues.extend(errors)
+                if not errors:
+                    verified.append(record)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                issues.append(dict(repo=spec["name"], code="checkout_error", message=str(exc)))
+    return int(bool(issues)), dict(ok=not issues, action="verify-upstream", manifest=str(manifest),
+                                  verified_repos=verified, issues=issues)
 
 
 # ---------------------------------------------------------------------------
@@ -2484,9 +2487,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    p_ver_up = sub.add_parser("verify-upstream", help="Verify upstream/ repos against ours/upstream.lock.")
+    p_ver_up = sub.add_parser("verify-upstream", help="Verify upstream/ repos against the current checkout and upstream.json.")
     p_ver_up.add_argument("--repo-root", help="Optional skill repository root (default: auto-detected).")
-    p_ver_up.add_argument("--lock-file", help="Optional path to upstream.lock.")
+    p_ver_up.add_argument("--manifest", help="Optional path to the dependency manifest.")
 
     p_intake = sub.add_parser("intake", help="Initialize case directory and/or lock original artifact into originals/.")
     p_intake.add_argument("--case-dir", required=True, help="Case root directory outside protected paths.")

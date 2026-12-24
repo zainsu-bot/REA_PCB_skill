@@ -1,0 +1,56 @@
+{
+  "schema_version": "2.0",
+  "repos": [
+    {
+      "name": "hw-review",
+      "repo_url": "https://github.com/ericshang98/hw-review.git",
+      "license": "MIT",
+      "license_rel_path": "LICENSE",
+      "sparse_paths": [],
+      "skill_entry_rel_path": "SKILL.md",
+      "required_files": [
+        "parse_epro2.py"
+      ]
+    },
+    {
+      "name": "pcba-design-skills",
+      "repo_url": "https://github.com/Keitark/pcba-design-skills.git",
+      "license": "MIT",
+      "license_rel_path": "LICENSE",
+      "sparse_paths": [
+        "/LICENSE",
+        "/.agents/skills/design-and-review-circuit",
+        "/.agents/skills/qualify-pcba-sourcing/LICENSE",
+        "/.agents/skills/qualify-pcba-sourcing/references/substitution-gate.md"
+      ],
+      "skill_entry_rel_path": ".agents/skills/design-and-review-circuit/SKILL.md",
+      "required_files": [
+        ".agents/skills/qualify-pcba-sourcing/references/substitution-gate.md"
+      ]
+    },
+    {
+      "name": "rea",
+      "repo_url": "https://github.com/morluto/rea.git",
+      "license": "MIT",
+      "license_rel_path": "LICENSE",
+      "sparse_paths": [
+        "/LICENSE",
+        "/.agents/skills/reverse-engineer-anything"
+      ],
+      "skill_entry_rel_path": ".agents/skills/reverse-engineer-anything/SKILL.md",
+      "required_files": []
+    },
+    {
+      "name": "reverse-skill",
+      "repo_url": "https://github.com/zhaoxuya520/reverse-skill.git",
+      "license": "MIT",
+      "license_rel_path": "LICENSE",
+      "sparse_paths": [
+        "/LICENSE",
+        "/skills/hardware-security"
+      ],
+      "skill_entry_rel_path": "skills/hardware-security/SKILL.md",
+      "required_files": []
+    }
+  ]
+}

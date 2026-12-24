@@ -1,6 +1,6 @@
 # 标准测量 CSV 格式与蜂鸣导通防误判补丁规范
 
-`ours/scripts/rea_pcb.py import` 接收标准 UTF-8（兼容 UTF-8 BOM）8 列 CSV，将原件锁入 `originals/` 后生成 `MS-xxx` 记录写入 `hardware-dossier.json`。
+`scripts/rea_pcb.py import` 接收标准 UTF-8（兼容 UTF-8 BOM）8 列 CSV，将原件锁入 `originals/` 后生成 `MS-xxx` 记录写入 `hardware-dossier.json`。
 
 ## 一、固定 8 列表头契约
 

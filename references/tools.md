@@ -1,6 +1,6 @@
 # 外部逆向软件与扩展插件协同索引
 
-本索引列出配合 `REA-PCB` 使用的外部软件与扩展插件原地址及**离线入账边界**。任何插件反推草图、公版图或参考板网表均须通过 `ours/scripts/rea_pcb.py intake` 锁入 `originals/`，在经待测板（`subject: "target_board"`）照片与实测闭环前，最高只能记为 `candidate` 或 `inferred`。
+本索引列出配合 `REA-PCB` 使用的外部软件与扩展插件原地址及**离线入账边界**。任何插件反推草图、公版图或参考板网表均须通过 `scripts/rea_pcb.py intake` 锁入 `originals/`，在经待测板（`subject: "target_board"`）照片与实测闭环前，最高只能记为 `candidate` 或 `inferred`。
 
 ## 1. 丝印反查手册 + 公版典型电路对照（第 1–3 步）
 
